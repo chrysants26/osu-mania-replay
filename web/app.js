@@ -113,16 +113,33 @@ function call(fn, ...args) {
 
 async function loadEngine() {
   const go = new Go();
+  const status = $('loading');
 
-  let instance;
+  // download with progress: on slow mobile connections this takes a while
+  const res = await fetch('mania.wasm');
+  if (!res.ok) throw new Error('mania.wasm: HTTP ' + res.status);
 
-  try {
-    ({ instance } = await WebAssembly.instantiateStreaming(fetch('mania.wasm'), go.importObject));
-  } catch (e) {
-    // servers that don't send application/wasm
-    const buf = await (await fetch('mania.wasm')).arrayBuffer();
-    ({ instance } = await WebAssembly.instantiate(buf, go.importObject));
+  const reader = res.body.getReader();
+  const parts = [];
+  let got = 0;
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    got += value.length;
+    status.textContent = `Memuat engine… ${(got / 1048576).toFixed(1)} MB`;
   }
+
+  const bytes = new Uint8Array(got);
+  let off = 0;
+  for (const p of parts) {
+    bytes.set(p, off);
+    off += p.length;
+  }
+
+  status.textContent = 'Menyiapkan engine…';
+  const { instance } = await WebAssembly.instantiate(bytes, go.importObject);
 
   go.run(instance);
 
@@ -131,6 +148,22 @@ async function loadEngine() {
   }
 
   core = window.maniaCore;
+}
+
+let engineReady = null;
+
+function startEngine() {
+  $('loading').hidden = false;
+
+  engineReady = loadEngine().then(() => {
+    $('loading').hidden = true;
+  }, e => {
+    $('loading').hidden = true;
+    engineReady = null; // the next file pick tries again
+    throw e;
+  });
+
+  return engineReady;
 }
 
 // ---------- file handling ----------
@@ -149,6 +182,16 @@ function showError(msg) {
 
 async function addFiles(list) {
   showError('');
+
+  // files picked before the engine finished loading wait for it instead of failing
+  if (!core) {
+    try {
+      await (engineReady || startEngine());
+    } catch (e) {
+      showError('Engine gagal dimuat: ' + e.message + '. Periksa koneksi lalu pilih file lagi, atau muat ulang halaman.');
+      return;
+    }
+  }
 
   const errors = [];
   let newReplay = false;
@@ -2225,11 +2268,15 @@ async function main() {
   bindPlayer();
 
   try {
-    await loadEngine();
-    $('loading').hidden = true;
+    await startEngine();
+  } catch (e) {
+    showError('Engine gagal dimuat: ' + e.message + '. Periksa koneksi lalu pilih file lagi, atau muat ulang halaman.');
+    return;
+  }
+
+  try {
     await loadFromQuery();
   } catch (e) {
-    $('loading').hidden = true;
     showError('Gagal memuat: ' + e.message);
   }
 }
