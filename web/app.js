@@ -986,9 +986,10 @@ class Game {
 
     try {
       // audio
-      onProgress(0, 'audio');
-      const mix = await this.renderAudioOffline(realDuration);
-      const audio = await encodeAudio(mix, cancelled);
+      onProgress(0, 'decode');
+      const mix = await this.renderAudioOffline(realDuration, onProgress);
+      if (cancelled()) return null;
+      const audio = await encodeAudio(mix, cancelled, onProgress);
       if (cancelled()) return null;
 
       // video
@@ -1057,7 +1058,7 @@ class Game {
     }
   }
 
-  async renderAudioOffline(realDuration) {
+  async renderAudioOffline(realDuration, onProgress = () => {}) {
     const sr = 48000;
     const octx = new OfflineAudioContext(2, Math.ceil(realDuration * sr) + sr, sr);
     const rate = this.rate;
@@ -1104,6 +1105,18 @@ class Game {
           s.start(when);
         }
       }
+    }
+
+    onProgress(0, 'mix');
+
+    // report progress while rendering: suspend every few seconds of audio
+    const total = octx.length / sr;
+    const step = Math.max(2, total / 40);
+    for (let t = step; t < total - 0.1; t += step) {
+      octx.suspend(t).then(() => {
+        onProgress(t / total, 'mix');
+        octx.resume();
+      });
     }
 
     const out = await octx.startRendering();
@@ -1680,7 +1693,7 @@ async function pickVideoConfig(w, h, fps) {
   throw new Error('Browser ini tidak bisa meng-encode H.264. Pakai tombol Rekam (real-time).');
 }
 
-async function encodeAudio(mix, cancelled) {
+async function encodeAudio(mix, cancelled, onProgress = () => {}) {
   const sr = 48000, ch = 2, bitrate = 192000;
   const cfg = { codec: 'mp4a.40.2', sampleRate: sr, numberOfChannels: ch, bitrate };
 
@@ -1728,6 +1741,11 @@ async function encodeAudio(mix, cancelled) {
     while (encoder.encodeQueueSize > 16) {
       await new Promise(r => encoder.addEventListener('dequeue', r, { once: true }));
     }
+
+    if ((i / step) % 25 === 0) {
+      onProgress(i / n, 'aac');
+      await yieldToBrowser();
+    }
   }
 
   await encoder.flush();
@@ -1771,17 +1789,44 @@ async function runFastExport() {
 
   const banner = $('recBanner');
   const btn = $('ctlExport');
+  banner.classList.add('exporting');
+  banner.innerHTML = '<div class="exp-text">⚡ Ekspor: memulai…</div><div class="exp-bar"><div></div></div>';
   banner.hidden = false;
+
+  const textEl = banner.querySelector('.exp-text');
+  const barEl = banner.querySelector('.exp-bar > div');
+  const exportStart = performance.now();
+  let label = 'memulai…';
+  let overall = 0;
+
+  // phases and their share of the whole bar
+  const PHASES = {
+    decode: [0, 0.05, 'membaca lagu'],
+    mix: [0.05, 0.15, 'mencampur musik + hitsound'],
+    aac: [0.15, 0.25, 'encode audio'],
+    video: [0.25, 0.99, 'encode video'],
+    mux: [0.99, 1, 'menyusun file MP4'],
+  };
+
+  const paint = () => {
+    const secs = Math.floor((performance.now() - exportStart) / 1000);
+    const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+    textEl.textContent = `⚡ Ekspor ${Math.floor(overall * 100)}% · ${label} · ${clock}${IS_TOUCH ? ' · jangan pindah aplikasi' : ''}`;
+    barEl.style.width = (overall * 100).toFixed(1) + '%';
+  };
+
+  // keeps the clock ticking: if it stops, the page is really frozen
+  const ticker = setInterval(paint, 500);
   btn.classList.add('on');
   btn.textContent = '■ Batal';
   $('ctlSeek').disabled = $('ctlRecord').disabled = $('optPlayback').disabled = true;
 
   try {
     const blob = await game.exportFast((p, phase, speedX) => {
-      const pct = Math.floor(p * 100);
-      banner.textContent = phase === 'audio' ? '⚡ Ekspor: menyiapkan audio…'
-        : phase === 'mux' ? '⚡ Ekspor: menyusun file MP4…'
-        : `⚡ Ekspor: ${pct}%${speedX ? ` · ${speedX.toFixed(1)}× real-time` : ''}${IS_TOUCH ? ' — jangan pindah aplikasi' : ''}`;
+      const [from, to, name] = PHASES[phase] || [overall, overall, phase];
+      overall = Math.max(overall, from + (to - from) * Math.min(Math.max(p, 0), 1));
+      label = name + (speedX ? ` (${speedX.toFixed(1)}× real-time)` : '');
+      paint();
     }, () => exportCancel);
 
     if (blob) {
@@ -1792,8 +1837,10 @@ async function runFastExport() {
   } catch (e) {
     alert('Ekspor gagal: ' + e.message);
   } finally {
+    clearInterval(ticker);
     keepAwake(false);
     banner.hidden = true;
+    banner.classList.remove('exporting');
     banner.textContent = '● Merekam — biarkan tab ini tetap terbuka & terlihat sampai selesai';
     btn.classList.remove('on');
     btn.textContent = '⚡ Ekspor';
