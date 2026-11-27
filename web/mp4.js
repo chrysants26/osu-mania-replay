@@ -121,6 +121,19 @@ const Mp4 = (() => {
       fullbox('esds', 0, 0, es));
   }
 
+  // Opus in ISO BMFF: 'Opus' sample entry with a dOps box (big-endian, unlike OpusHead)
+  function opus(sampleRate, channels, opusHead) {
+    let preSkip = 312;
+    if (opusHead && opusHead.length >= 12) preSkip = opusHead[10] | (opusHead[11] << 8);
+
+    const dOps = box('dOps', u8(0, channels), u16(preSkip), u32(sampleRate), u16(0), u8(0));
+
+    return box('Opus',
+      new Uint8Array(6), u16(1), u32(0), u32(0),
+      u16(channels), u16(16), u16(0), u16(0), u32(sampleRate * 65536),
+      dOps);
+  }
+
   // AudioSpecificConfig for AAC-LC when the encoder doesn't give one
   function defaultAsc(sampleRate, channels) {
     const rates = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
@@ -130,7 +143,7 @@ const Mp4 = (() => {
 
   /**
    * video: { width, height, fps, chunks: [{ data: Uint8Array, key: bool }], description: Uint8Array (avcC) }
-   * audio: { sampleRate, channels, bitrate, chunks: [{ data }], description?: Uint8Array } or null
+   * audio: { codec: 'aac' | 'opus', sampleRate, channels, bitrate, frameSamples, chunks: [{ data }], description?: Uint8Array } or null
    * returns a Blob (video/mp4)
    */
   function build(video, audio) {
@@ -144,7 +157,9 @@ const Mp4 = (() => {
     video.chunks.forEach((c, i) => c.key && keys.push(i + 1));
 
     const aSizes = audio ? audio.chunks.map(c => c.data.length) : [];
-    const asc = audio ? (audio.description && audio.description.length ? audio.description : defaultAsc(audio.sampleRate, audio.channels)) : null;
+    const isOpus = audio && audio.codec === 'opus';
+    const frameSamples = audio ? (audio.frameSamples || (isOpus ? 960 : 1024)) : 0;
+    const asc = audio && !isOpus ? (audio.description && audio.description.length ? audio.description : defaultAsc(audio.sampleRate, audio.channels)) : null;
 
     const makeMoov = (vOffsets, aOffsets) => {
       const tracks = [
@@ -162,20 +177,20 @@ const Mp4 = (() => {
       if (audio) {
         const aCount = audio.chunks.length;
         tracks.push(box('trak',
-          tkhd(2, Math.round(aCount * 1024 * 1000 / audio.sampleRate), 0, 0, true),
+          tkhd(2, Math.round(aCount * frameSamples * 1000 / audio.sampleRate), 0, 0, true),
           box('mdia',
-            mdhd(audio.sampleRate, aCount * 1024),
+            mdhd(audio.sampleRate, aCount * frameSamples),
             hdlr('soun', 'SoundHandler'),
             box('minf',
               fullbox('smhd', 0, 0, u16(0), u16(0)),
               dinf(),
-              stbl(mp4a(audio.sampleRate, audio.channels, asc, audio.bitrate), aCount, 1024, aSizes, aOffsets, null)))));
+              stbl(isOpus ? opus(audio.sampleRate, audio.channels, audio.description) : mp4a(audio.sampleRate, audio.channels, asc, audio.bitrate), aCount, frameSamples, aSizes, aOffsets, null)))));
       }
 
       return box('moov', mvhd(durationMs), ...tracks);
     };
 
-    const ftyp = box('ftyp', str('isom'), u32(512), str('isomiso2avc1mp41'));
+    const ftyp = box('ftyp', str('isom'), u32(512), str(audio && audio.codec === 'opus' ? 'isomiso2avc1mp41Opus' : 'isomiso2avc1mp41'));
 
     // first pass with placeholder offsets to learn the moov size (it doesn't change)
     const moovSize = makeMoov(new Array(vCount).fill(0), new Array(aSizes.length).fill(0)).length;

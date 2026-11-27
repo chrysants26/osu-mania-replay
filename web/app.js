@@ -684,7 +684,7 @@ class Game {
   setupAudioGraph() {
     if (this.actx) return;
 
-    const actx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    const actx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive', sampleRate: 48000 });
     const src = actx.createMediaElementSource(this.audio);
     const gain = actx.createGain();
 
@@ -1112,7 +1112,7 @@ class Game {
     // report progress while rendering: suspend every few seconds of audio
     const total = octx.length / sr;
     const step = Math.max(2, total / 40);
-    for (let t = step; t < total - 0.1; t += step) {
+    for (let t = step; typeof octx.suspend === 'function' && t < total - 0.1; t += step) {
       octx.suspend(t).then(() => {
         onProgress(t / total, 'mix');
         octx.resume();
@@ -1693,22 +1693,41 @@ async function pickVideoConfig(w, h, fps) {
   throw new Error('Browser ini tidak bisa meng-encode H.264. Pakai tombol Rekam (real-time).');
 }
 
-async function encodeAudio(mix, cancelled, onProgress = () => {}) {
-  const sr = 48000, ch = 2, bitrate = 192000;
-  const cfg = { codec: 'mp4a.40.2', sampleRate: sr, numberOfChannels: ch, bitrate };
+// pickAudioCodec prefers AAC (plays everywhere) and falls back to Opus (e.g. Firefox), both stored in MP4
+async function pickAudioCodec(sampleRate, channels) {
+  const candidates = [
+    { codec: 'aac', cfg: { codec: 'mp4a.40.2', sampleRate, numberOfChannels: channels, bitrate: 192000 } },
+    { codec: 'opus', cfg: { codec: 'opus', sampleRate: 48000, numberOfChannels: channels, bitrate: 160000 } },
+  ];
 
-  const sup = await AudioEncoder.isConfigSupported(cfg).catch(() => ({ supported: false }));
-  if (!sup.supported) throw new Error('Browser ini tidak bisa meng-encode audio AAC. Pakai Chrome/Edge versi baru, atau tombol Rekam (real-time).');
+  for (const c of candidates) {
+    if (c.codec === 'opus' && sampleRate !== 48000) continue;
+    const r = await AudioEncoder.isConfigSupported(c.cfg).catch(() => ({ supported: false }));
+    if (r.supported) return c;
+  }
+
+  return null;
+}
+
+async function encodeAudio(mix, cancelled, onProgress = () => {}) {
+  const sr = 48000, ch = 2;
+
+  const pick = await pickAudioCodec(sr, ch);
+  if (!pick) throw new Error('Browser ini tidak bisa meng-encode audio (AAC/Opus). Pakai Chrome/Edge versi baru, atau tombol Rekam (real-time).');
+  const cfg = pick.cfg;
+  const bitrate = cfg.bitrate;
 
   const chunks = [];
   let description = null;
   let error = null;
+  let frameSamples = 0;
 
   const encoder = new AudioEncoder({
     output: (chunk, meta) => {
       if (meta && meta.decoderConfig && meta.decoderConfig.description) {
         description = new Uint8Array(meta.decoderConfig.description);
       }
+      if (!frameSamples && chunk.duration) frameSamples = Math.round(chunk.duration * sr / 1e6);
       const data = new Uint8Array(chunk.byteLength);
       chunk.copyTo(data);
       chunks.push({ data });
@@ -1752,7 +1771,7 @@ async function encodeAudio(mix, cancelled, onProgress = () => {}) {
   encoder.close();
   if (error) throw error;
 
-  return { sampleRate: sr, channels: ch, bitrate, chunks, description };
+  return { codec: pick.codec, sampleRate: sr, channels: ch, bitrate, frameSamples, chunks, description };
 }
 
 function downloadBlob(blob, name) {
@@ -1883,13 +1902,14 @@ class WcRecorder {
     this.venc.configure(vcfg);
 
     // the audio encoder is configured from the first audio data (its real sample rate and channel count)
-    const probe = { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 };
-    const sup = await AudioEncoder.isConfigSupported(probe).catch(() => ({ supported: false }));
-    if (!sup.supported) throw new Error('AAC encoding not supported');
+    const probe = await pickAudioCodec(48000, 2);
+    if (!probe) throw new Error('no supported audio encoder');
+    this.audioCodec = probe.codec;
 
     this.aenc = new AudioEncoder({
       output: (chunk, meta) => {
         if (meta && meta.decoderConfig && meta.decoderConfig.description) this.adesc = new Uint8Array(meta.decoderConfig.description);
+        if (!this.frameSamples && chunk.duration) this.frameSamples = Math.round(chunk.duration * this.sampleRate / 1e6);
         const data = new Uint8Array(chunk.byteLength);
         chunk.copyTo(data);
         this.achunks.push({ data });
@@ -1923,7 +1943,10 @@ class WcRecorder {
       if (!this.sampleRate) {
         this.sampleRate = ad.sampleRate;
         this.channels = Math.min(ad.numberOfChannels, 2);
-        this.aenc.configure({ codec: 'mp4a.40.2', sampleRate: this.sampleRate, numberOfChannels: this.channels, bitrate: 192000 });
+        const pick = await pickAudioCodec(this.sampleRate, this.channels);
+        if (!pick) throw new Error('no supported audio encoder for ' + this.sampleRate + ' Hz');
+        this.audioCodec = pick.codec;
+        this.aenc.configure(pick.cfg);
       }
 
       if (this.state === 'recording' && ad.sampleRate === this.sampleRate) {
@@ -1999,7 +2022,7 @@ class WcRecorder {
 
     const blob = Mp4.build(
       { width: this.canvas.width, height: this.canvas.height, fps: this.fps, chunks: this.vchunks, description: this.vdesc },
-      this.achunks.length ? { sampleRate: this.sampleRate, channels: this.channels, bitrate: 192000, chunks: this.achunks, description: this.adesc } : null,
+      this.achunks.length ? { codec: this.audioCodec, sampleRate: this.sampleRate, channels: this.channels, bitrate: 192000, frameSamples: this.frameSamples, chunks: this.achunks, description: this.adesc } : null,
     );
 
     if (this.onstop) this.onstop(blob);
