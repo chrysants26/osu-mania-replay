@@ -1,0 +1,142 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>danser mania skin sprites</title>
+<style>
+@font-face { font-family: "Quicksand"; src: url("../../web/fonts/Quicksand-Bold.ttf"); font-weight: 700; }
+</style>
+</head>
+<body>
+<script>
+// Draws the osu!mania skin sprites with the same shapes and colours as the web viewer (web/app.js).
+// All sprites are @2x. Proportions follow the viewer at 1080p: column 85 px, note 32 px, key area 151 px.
+
+const COL = { w: [235, 237, 245], b: [92, 184, 255], s: [255, 199, 64] };
+const KEY_UP = { w: [46, 47, 54], b: [27, 42, 64], s: [46, 47, 54] };
+const RESULTS = {
+  'mania-hit300g': ['MAX', '#bff2ff'],
+  'mania-hit300': ['300', '#ffd94d'],
+  'mania-hit200': ['200', '#73e659'],
+  'mania-hit100': ['100', '#5999ff'],
+  'mania-hit50': ['50', '#b3b3b3'],
+  'mania-hit0': ['Miss', '#ff4d4d'],
+};
+
+const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+
+function sprite(w, h, draw) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  draw(ctx, w, h);
+  return c.toDataURL('image/png');
+}
+
+const W = 170;           // column width @2x (85 px at 1080p)
+const NOTE_H = 64;       // note height (32 px)
+
+function renderAll() {
+  const out = {};
+
+  for (const [k, c] of Object.entries(COL)) {
+    // note & hold head: full height, 2 px gap at each side
+    out[`mania-note-${k}@2x`] = sprite(W, NOTE_H, ctx => {
+      ctx.fillStyle = rgba(c, 1);
+      ctx.fillRect(4, 0, W - 8, NOTE_H);
+    });
+
+    // hold body: 76% wide, semi transparent (stretched by osu!)
+    out[`mania-body-${k}@2x`] = sprite(W, 64, ctx => {
+      ctx.fillStyle = rgba(c, 0.55);
+      ctx.fillRect(Math.round(W * 0.12), 0, Math.round(W * 0.76), 64);
+    });
+
+    // hold tail cap
+    out[`mania-tail-${k}@2x`] = sprite(W, Math.round(NOTE_H * 0.3), (ctx, w, h) => {
+      ctx.fillStyle = rgba(c, 0.9);
+      ctx.fillRect(Math.round(W * 0.12), 0, Math.round(W * 0.76), h);
+    });
+
+    // keys: box with 6 px side and 10 px top/bottom margins in a 151 px tall area
+    const keyH = 302;
+    out[`mania-key-${k}@2x`] = sprite(W, keyH, ctx => {
+      ctx.fillStyle = rgba(KEY_UP[k], 1);
+      ctx.fillRect(12, 20, W - 24, keyH - 40);
+    });
+    out[`mania-key-${k}D@2x`] = sprite(W, keyH, ctx => {
+      ctx.fillStyle = rgba(c, 0.85);
+      ctx.fillRect(12, 20, W - 24, keyH - 40);
+    });
+  }
+
+  // column lighting: white gradient (tinted per column by ColourLight in skin.ini), 40% of the travel distance
+  out['mania-stage-light@2x'] = sprite(W, 742, (ctx, w, h) => {
+    const g = ctx.createLinearGradient(0, h, 0, 0);
+    g.addColorStop(0, 'rgba(255,255,255,0.3)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, w, h);
+  });
+
+  // judgement line
+  out['mania-stage-hint@2x'] = sprite(64, 8, (ctx, w, h) => {
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.fillRect(0, 0, w, h);
+  });
+
+  // stage borders
+  for (const side of ['left', 'right']) {
+    out[`mania-stage-${side}@2x`] = sprite(6, 16, (ctx, w, h) => {
+      ctx.fillStyle = 'rgba(220,220,230,0.7)';
+      ctx.fillRect(0, 0, w, h);
+    });
+  }
+
+  // the viewer has no hit bursts: an empty image turns them off
+  out['mania-lighting-none'] = sprite(1, 1, () => {});
+
+  const text = (s, size, color) => {
+    const font = `700 ${size}px Quicksand`;
+    const m = document.createElement('canvas').getContext('2d');
+    m.font = font;
+    const w = Math.ceil(m.measureText(s).width) + 16;
+    const h = Math.ceil(size * 1.3);
+    return sprite(w, h, ctx => {
+      ctx.font = font;
+      ctx.fillStyle = color;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(s, w / 2, h / 2 + size * 0.04);
+    });
+  };
+
+  for (const [name, [s, color]] of Object.entries(RESULTS)) out[name + '@2x'] = text(s, 80, color);
+
+  // score / combo digits: fixed width so numbers don't wobble
+  const size = 84;
+  const m = document.createElement('canvas').getContext('2d');
+  m.font = `700 ${size}px Quicksand`;
+  const cell = Math.ceil(m.measureText('0').width * 1.02);
+  const h = Math.ceil(size * 1.2);
+
+  for (let d = 0; d <= 9; d++) {
+    out[`score-${d}@2x`] = sprite(cell, h, ctx => {
+      ctx.font = `700 ${size}px Quicksand`;
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(d), cell / 2, h / 2 + size * 0.04);
+    });
+  }
+
+  for (const [name, ch] of [['score-x', 'x'], ['score-percent', '%'], ['score-dot', '.'], ['score-comma', ',']]) {
+    out[name + '@2x'] = text(ch, size, '#fff');
+  }
+
+  return out;
+}
+</script>
+</body>
+</html>

@@ -153,3 +153,7 @@ input:disabled { opacity: .4; }
 .exp-bar > div { height: 100%; width: 0; background: #ffd84d; transition: width .25s; }
 
 .loading { margin: 12px 0 0; }
+
+.skin-card { margin-top: 14px; }
+.skin-card p { margin: 4px 0 10px; }
+.small { font-size: 13px; }
