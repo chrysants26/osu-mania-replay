@@ -17,12 +17,12 @@
 
   <section id="drop" class="drop">
     <div class="drop-inner">
-      <strong>Tarik &amp; lepas file di sini</strong>
+      <strong class="desktop-only">Tarik &amp; lepas file di sini</strong>
       <span>replay <code>.osr</code> (beatmap diunduh otomatis) — atau tambahkan <code>.osz</code> / folder lagu sendiri</span>
       <div class="pick">
-        <label class="btn">Pilih replay (.osr)<input id="pickReplay" type="file" accept=".osr" hidden></label>
-        <label class="btn">Pilih beatmap (.osz)<input id="pickOsz" type="file" accept=".osz,.zip,.osu" multiple hidden></label>
-        <label class="btn">Pilih folder lagu<input id="pickFolder" type="file" webkitdirectory multiple hidden></label>
+        <label class="btn">Pilih replay (.osr)<input id="pickReplay" type="file" hidden></label>
+        <label class="btn">Pilih beatmap (.osz)<input id="pickOsz" type="file" multiple hidden></label>
+        <label class="btn" id="folderBtn">Pilih folder lagu<input id="pickFolder" type="file" webkitdirectory multiple hidden></label>
       </div>
     </div>
   </section>
@@ -41,6 +41,15 @@
     </div>
   </section>
 
+  <div class="actions">
+    <button id="btnPlay" class="btn primary" disabled>▶ Putar</button>
+    <button id="btnExport" class="btn export" disabled title="Render secepat mungkin dengan encoder video GPU, tidak perlu menunggu lagu selesai diputar">⚡ Ekspor video cepat</button>
+    <button id="btnRecord" class="btn record" disabled title="Merekam sambil diputar (real-time)">● Rekam real-time</button>
+  </div>
+
+  <p id="error" class="error" hidden></p>
+  <p id="loading" class="muted">Memuat engine…</p>
+
   <span id="settingsHome" hidden></span>
   <section class="card settings" id="settingsCard">
     <div class="settings-head">
@@ -58,6 +67,11 @@
         <select id="optRes">
           <option value="1280x720">1280 × 720</option>
           <option value="1920x1080">1920 × 1080</option>
+        </select></label>
+      <label>FPS video
+        <select id="optFps">
+          <option value="60">60 fps</option>
+          <option value="30">30 fps (lebih ringan)</option>
         </select></label>
     </div>
 
@@ -92,13 +106,7 @@
     </div>
   </section>
 
-  <div class="actions">
-    <button id="btnPlay" class="btn primary" disabled>▶ Putar</button>
-    <button id="btnRecord" class="btn record" disabled>● Rekam video</button>
-  </div>
 
-  <p id="error" class="error" hidden></p>
-  <p id="loading" class="muted">Memuat engine…</p>
 
   <footer>
     Judgement osu!stable &amp; lazer dari <a href="https://github.com/Wieku/danser-go">danser-go</a> (GPL-3.0). Bukan produk resmi osu!.
@@ -113,6 +121,7 @@
     <span id="ctlTime" class="time">0:00 / 0:00</span>
     <input id="ctlSeek" type="range" min="0" max="1000" value="0">
     <button id="ctlSettings" class="icon" title="Pengaturan">⚙</button>
+    <button id="ctlExport" class="btn export small">⚡ Ekspor</button>
     <button id="ctlRecord" class="btn record small">● Rekam</button>
     <button id="ctlFull" class="icon" title="Layar penuh">⛶</button>
   </div>
@@ -121,6 +130,7 @@
 </section>
 
 <script src="wasm_exec.js"></script>
+<script src="mp4.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

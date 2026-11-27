@@ -24,7 +24,7 @@ const DEFAULTS = {
   down: true, sv: true, hitError: true, counter: true,
   playback: 1, hitsounds: true, hsVolume: 60,
   colWidth: 85, hitPos: 86, keyOverlay: true, hud: true,
-  autoDownload: true,
+  autoDownload: true, fps: 60,
 };
 
 const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('maniaweb.settings') || '{}'));
@@ -71,7 +71,7 @@ function bindSettings() {
 
   $('optReset').addEventListener('click', () => {
     const res = settings.res;
-    Object.assign(settings, DEFAULTS, { res });
+    Object.assign(settings, DEFAULTS, { res, fps: settings.fps });
     saveSettings();
 
     for (const [id, key, out, fmt] of ranges) {
@@ -82,6 +82,12 @@ function bindSettings() {
     for (const [id, key] of checks) $(id).checked = settings[key];
 
     if (game) game.applySettings();
+  });
+
+  $('optFps').value = String(settings.fps);
+  $('optFps').addEventListener('change', () => {
+    settings.fps = Number($('optFps').value);
+    saveSettings();
   });
 
   $('optRes').value = settings.res;
@@ -405,6 +411,7 @@ function refresh() {
 
   $('btnPlay').disabled = !cur;
   $('btnRecord').disabled = !cur || !recordSupported();
+  $('btnExport').disabled = !cur || !exportSupported();
 }
 
 function esc(s) {
@@ -418,6 +425,8 @@ function fmtDate(iso) {
 }
 
 function bindInputs() {
+  if (IS_TOUCH || !('webkitdirectory' in document.createElement('input'))) $('folderBtn').hidden = true;
+
   const fromInput = el => Array.from(el.files).map(f => ({ name: f.webkitRelativePath || f.name, file: f }));
 
   for (const id of ['pickReplay', 'pickOsz', 'pickFolder']) {
@@ -463,6 +472,7 @@ function bindInputs() {
   });
 
   $('btnPlay').addEventListener('click', () => startGame(false));
+  $('btnExport').addEventListener('click', () => startGame('export'));
   $('btnRecord').addEventListener('click', () => startGame(true));
 }
 
@@ -607,6 +617,7 @@ class Game {
 
     const audioBytes = a.meta.audio ? call('getFile', this.osuFile, a.meta.audio) : null;
     if (!audioBytes) throw new Error(`File audio "${a.meta.audio}" tidak ditemukan di beatmap.`);
+    this.audioBytes = audioBytes;
 
     const type = /\.ogg$/i.test(a.meta.audio) ? 'audio/ogg' : /\.wav$/i.test(a.meta.audio) ? 'audio/wav' : 'audio/mpeg';
     this.audioUrl = URL.createObjectURL(new Blob([audioBytes], { type }));
@@ -834,7 +845,7 @@ class Game {
 
     this.setupAudioGraph();
 
-    const stream = this.canvas.captureStream(60);
+    const stream = this.canvas.captureStream(settings.fps === 30 ? 30 : 60);
     for (const tr of this.recDest.stream.getAudioTracks()) stream.addTrack(tr);
 
     const mime = pickMime();
@@ -858,6 +869,7 @@ class Game {
 
     this.recorder.start(1000);
     this.play();
+    keepAwake(true);
 
     $('recBanner').hidden = false;
     $('ctlRecord').classList.add('on');
@@ -871,6 +883,7 @@ class Game {
 
     const rec = this.recorder;
     this.recorder = null;
+    keepAwake(false);
 
     if (rec.state !== 'inactive') rec.stop();
 
@@ -902,6 +915,145 @@ class Game {
     link.remove();
 
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+
+  // ----- fast export: render as fast as possible with WebCodecs instead of recording in real time -----
+
+  async exportFast(onProgress, cancelled) {
+    const [w, h] = settings.res.split('x').map(Number);
+    const fps = settings.fps === 30 ? 30 : 60;
+    const rate = this.rate;
+    const t0 = this.startTime;
+    const realDuration = (this.endTime - t0) / rate / 1000;
+    const total = Math.ceil(realDuration * fps);
+
+    this.pause();
+    this.exporting = true;
+
+    try {
+      // audio
+      onProgress(0, 'audio');
+      const mix = await this.renderAudioOffline(realDuration);
+      const audio = await encodeAudio(mix, cancelled);
+      if (cancelled()) return null;
+
+      // video
+      this.canvas.width = w;
+      this.canvas.height = h;
+      this.lastCombo = 0;
+      this.comboChange = -NEVER;
+
+      const config = await pickVideoConfig(w, h, fps);
+      const chunks = [];
+      let description = null;
+      let error = null;
+
+      const encoder = new VideoEncoder({
+        output: (chunk, meta) => {
+          if (meta && meta.decoderConfig && meta.decoderConfig.description) {
+            description = new Uint8Array(meta.decoderConfig.description);
+          }
+          const data = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(data);
+          chunks.push({ data, key: chunk.type === 'key' });
+        },
+        error: e => (error = e),
+      });
+
+      encoder.configure(config);
+
+      const started = performance.now();
+
+      for (let i = 0; i < total; i++) {
+        if (error) throw error;
+        if (cancelled()) {
+          encoder.close();
+          return null;
+        }
+
+        this.draw(t0 + i * 1000 / fps * rate);
+
+        const frame = new VideoFrame(this.canvas, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) });
+        encoder.encode(frame, { keyFrame: i % (fps * 2) === 0 });
+        frame.close();
+
+        while (encoder.encodeQueueSize > 6) {
+          await new Promise(r => encoder.addEventListener('dequeue', r, { once: true }));
+        }
+
+        if (i % 20 === 0) {
+          const speedX = (i / fps) / ((performance.now() - started) / 1000);
+          onProgress(i / total, 'video', speedX);
+          await yieldToBrowser();
+        }
+      }
+
+      await encoder.flush();
+      encoder.close();
+      if (error) throw error;
+      if (!description) throw new Error('Encoder tidak memberikan konfigurasi H.264 (avcC).');
+
+      onProgress(1, 'mux');
+
+      return Mp4.build({ width: w, height: h, fps, chunks, description }, audio);
+    } finally {
+      this.exporting = false;
+      this.canvas.width = 1920;
+      this.canvas.height = 1080;
+    }
+  }
+
+  async renderAudioOffline(realDuration) {
+    const sr = 48000;
+    const octx = new OfflineAudioContext(2, Math.ceil(realDuration * sr) + sr, sr);
+    const rate = this.rate;
+    const t0 = this.startTime;
+
+    const music = await octx.decodeAudioData(this.audioBytes.slice().buffer);
+    const src = octx.createBufferSource();
+    src.buffer = music;
+    src.playbackRate.value = rate;
+
+    const mg = octx.createGain();
+    mg.gain.value = settings.volume / 100;
+    src.connect(mg);
+    mg.connect(octx.destination);
+
+    if (t0 < 0) src.start(-t0 / rate / 1000, 0);
+    else src.start(0, t0 / 1000);
+
+    if (settings.hitsounds && this.samples) {
+      const hg = octx.createGain();
+      hg.gain.value = settings.hsVolume / 100;
+      hg.connect(octx.destination);
+
+      const p = this.presses;
+      for (let i = 0; i < p.length; i += 3) {
+        const time = p[i], note = p[i + 2];
+        if (note < 0 || time < t0 || time > this.endTime) continue;
+
+        const snd = this.a.sounds[note];
+        if (!snd) continue;
+
+        const when = (time - t0) / rate / 1000;
+
+        for (let j = 1; j < snd.length; j++) {
+          const buf = this.samples.get(snd[j]);
+          if (!buf) continue;
+
+          const s = octx.createBufferSource();
+          s.buffer = buf;
+          const g = octx.createGain();
+          g.gain.value = snd[0];
+          s.connect(g);
+          g.connect(hg);
+          s.start(when);
+        }
+      }
+    }
+
+    const out = await octx.startRendering();
+    return { buffer: out, length: Math.ceil(realDuration * sr) };
   }
 
   onVisibility() {
@@ -960,6 +1112,7 @@ class Game {
   // ----- drawing -----
 
   frame() {
+    if (this.exporting) return;
     if (this.playing) this.syncAudio(false);
 
     let t = this.now();
@@ -1420,6 +1573,178 @@ function synthSample(actx, kind) {
   }
 }
 
+const IS_TOUCH = matchMedia('(pointer: coarse)').matches;
+
+let wakeLock = null;
+
+async function keepAwake(on) {
+  try {
+    if (on && 'wakeLock' in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => (wakeLock = null));
+    } else if (!on && wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch (e) {
+    // not supported or denied: not critical
+  }
+}
+
+function yieldToBrowser() {
+  // MessageChannel isn't throttled like setTimeout in background tabs
+  return new Promise(r => {
+    const ch = new MessageChannel();
+    ch.port1.onmessage = () => r();
+    ch.port2.postMessage(0);
+  });
+}
+
+function exportSupported() {
+  return typeof VideoEncoder !== 'undefined' && typeof AudioEncoder !== 'undefined' && typeof OfflineAudioContext !== 'undefined';
+}
+
+async function pickVideoConfig(w, h, fps) {
+  const big = w * h > 1280 * 720;
+  const bitrate = big ? 10_000_000 : 6_000_000;
+  const codecs = big ? ['avc1.64002a', 'avc1.4d002a', 'avc1.42002a'] : ['avc1.640020', 'avc1.4d0020', 'avc1.420020'];
+
+  for (const accel of ['prefer-hardware', 'no-preference']) {
+    for (const codec of codecs) {
+      const cfg = { codec, width: w, height: h, bitrate, framerate: fps, avc: { format: 'avc' }, hardwareAcceleration: accel, latencyMode: 'quality' };
+      try {
+        const r = await VideoEncoder.isConfigSupported(cfg);
+        if (r.supported) return r.config;
+      } catch (e) {
+        // try the next one
+      }
+    }
+  }
+
+  throw new Error('Browser ini tidak bisa meng-encode H.264. Pakai tombol Rekam (real-time).');
+}
+
+async function encodeAudio(mix, cancelled) {
+  const sr = 48000, ch = 2, bitrate = 192000;
+  const cfg = { codec: 'mp4a.40.2', sampleRate: sr, numberOfChannels: ch, bitrate };
+
+  const sup = await AudioEncoder.isConfigSupported(cfg).catch(() => ({ supported: false }));
+  if (!sup.supported) throw new Error('Browser ini tidak bisa meng-encode audio AAC. Pakai Chrome/Edge versi baru, atau tombol Rekam (real-time).');
+
+  const chunks = [];
+  let description = null;
+  let error = null;
+
+  const encoder = new AudioEncoder({
+    output: (chunk, meta) => {
+      if (meta && meta.decoderConfig && meta.decoderConfig.description) {
+        description = new Uint8Array(meta.decoderConfig.description);
+      }
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      chunks.push({ data });
+    },
+    error: e => (error = e),
+  });
+
+  encoder.configure(cfg);
+
+  const L = mix.buffer.getChannelData(0), R = mix.buffer.getChannelData(1);
+  const n = mix.length;
+  const step = 4800;
+
+  for (let i = 0; i < n; i += step) {
+    if (error) throw error;
+    if (cancelled()) {
+      encoder.close();
+      return null;
+    }
+
+    const m = Math.min(step, n - i);
+    const data = new Float32Array(m * 2);
+    data.set(L.subarray(i, i + m), 0);
+    data.set(R.subarray(i, i + m), m);
+
+    const ad = new AudioData({ format: 'f32-planar', sampleRate: sr, numberOfFrames: m, numberOfChannels: ch, timestamp: Math.round(i / sr * 1e6), data });
+    encoder.encode(ad);
+    ad.close();
+
+    while (encoder.encodeQueueSize > 16) {
+      await new Promise(r => encoder.addEventListener('dequeue', r, { once: true }));
+    }
+  }
+
+  await encoder.flush();
+  encoder.close();
+  if (error) throw error;
+
+  return { sampleRate: sr, channels: ch, bitrate, chunks, description };
+}
+
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+let exportCancel = false;
+
+async function runFastExport() {
+  if (!game || game.exporting || game.recorder) {
+    if (game && game.exporting) exportCancel = true;
+    return;
+  }
+
+  if (!exportSupported()) {
+    alert('Browser ini belum mendukung ekspor cepat (WebCodecs). Pakai Chrome atau Edge versi baru, atau tombol Rekam (real-time).');
+    return;
+  }
+
+  if (game.rate !== 1 && !game.a.nightcore &&
+      !confirm('Dengan kecepatan ≠ 1× (mod DT/HT atau kecepatan putar), ekspor cepat ikut mengubah pitch lagu (seperti Nightcore). Tombol Rekam (real-time) menjaga pitch. Lanjut ekspor cepat?')) {
+    return;
+  }
+
+  exportCancel = false;
+  keepAwake(true);
+
+  const banner = $('recBanner');
+  const btn = $('ctlExport');
+  banner.hidden = false;
+  btn.classList.add('on');
+  btn.textContent = '■ Batal';
+  $('ctlSeek').disabled = $('ctlRecord').disabled = $('optPlayback').disabled = true;
+
+  try {
+    const blob = await game.exportFast((p, phase, speedX) => {
+      const pct = Math.floor(p * 100);
+      banner.textContent = phase === 'audio' ? '⚡ Ekspor: menyiapkan audio…'
+        : phase === 'mux' ? '⚡ Ekspor: menyusun file MP4…'
+        : `⚡ Ekspor: ${pct}%${speedX ? ` · ${speedX.toFixed(1)}× real-time` : ''}${IS_TOUCH ? ' — jangan pindah aplikasi' : ''}`;
+    }, () => exportCancel);
+
+    if (blob) {
+      const m = game.a.meta;
+      const who = game.a.player ? ` (${game.a.player})` : '';
+      downloadBlob(blob, `${m.artist} - ${m.title} [${m.version}]${who}.mp4`.replace(/[\\/:*?"<>|]/g, '_'));
+    }
+  } catch (e) {
+    alert('Ekspor gagal: ' + e.message);
+  } finally {
+    keepAwake(false);
+    banner.hidden = true;
+    banner.textContent = '● Merekam — biarkan tab ini tetap terbuka & terlihat sampai selesai';
+    btn.classList.remove('on');
+    btn.textContent = '⚡ Ekspor';
+    $('ctlSeek').disabled = $('ctlRecord').disabled = $('optPlayback').disabled = false;
+  }
+}
+
 function recordSupported() {
   return typeof MediaRecorder !== 'undefined' && !!HTMLCanvasElement.prototype.captureStream && !!pickMime();
 }
@@ -1446,7 +1771,7 @@ async function startGame(record, startAt) {
 
   if (!state.selected) return;
 
-  $('btnPlay').disabled = $('btnRecord').disabled = true;
+  $('btnPlay').disabled = $('btnRecord').disabled = $('btnExport').disabled = true;
   $('loading').hidden = false;
   $('loading').textContent = 'Menyiapkan replay…';
 
@@ -1484,7 +1809,8 @@ async function startGame(record, startAt) {
     return;
   }
 
-  if (record) game.startRecording();
+  if (record === 'export') runFastExport();
+  else if (record) game.startRecording();
   else game.play();
 }
 
@@ -1504,6 +1830,11 @@ function toggleSettingsPanel(open) {
 }
 
 function backToSetup() {
+  if (game && game.exporting) {
+    exportCancel = true;
+    return;
+  }
+
   toggleSettingsPanel(false);
   cancelAnimationFrame(rafId);
   if (game) game.dispose();
@@ -1535,6 +1866,7 @@ function bindPlayer() {
   });
 
   $('ctlSettings').addEventListener('click', () => toggleSettingsPanel());
+  $('ctlExport').addEventListener('click', () => runFastExport());
 
   $('ctlRecord').addEventListener('click', () => {
     if (!game) return;
@@ -1550,7 +1882,11 @@ function bindPlayer() {
 
   $('ctlFull').addEventListener('click', () => {
     if (document.fullscreenElement) document.exitFullscreen();
-    else $('player').requestFullscreen();
+    else {
+      $('player').requestFullscreen().then(() => {
+        if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(() => {});
+      }).catch(() => {});
+    }
   });
 
   document.addEventListener('keydown', e => {

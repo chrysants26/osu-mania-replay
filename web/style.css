@@ -69,7 +69,7 @@ select { background: #20232e; color: var(--text); border: 1px solid var(--line);
 .muted { color: var(--muted); }
 .error { color: var(--red); white-space: pre-wrap; }
 
-.actions { display: flex; gap: 12px; margin-top: 18px; }
+.actions { display: flex; gap: 12px; margin: 18px 0 14px; }
 
 .btn {
   display: inline-block;
@@ -125,3 +125,25 @@ input:disabled { opacity: .4; }
 #btnDownload { margin-top: 8px; }
 #dlStatus { margin-top: 6px; }
 #dlStatus.warn { color: var(--gold); }
+
+.btn.export { color: #ffd84d; }
+.btn.export.on { background: #ffd84d; border-color: #ffd84d; color: #08131f; }
+
+.actions { flex-wrap: wrap; }
+
+@media (pointer: coarse) {
+  .desktop-only { display: none; }
+  .drop { border-style: solid; padding: 18px; }
+  .btn { padding: 11px 16px; }
+  input[type=range] { height: 28px; }
+  .grid label.check input { width: 20px; height: 20px; }
+}
+
+@media (max-width: 700px) {
+  .setup { padding: 20px 14px 40px; }
+  .brand h1 { font-size: 28px; }
+  .controls { gap: 6px; padding: 6px 8px; }
+  .controls .time { display: none; }
+  .controls .btn.small { padding: 5px 8px; }
+  .rec-banner { width: 92%; text-align: center; font-size: 13px; }
+}

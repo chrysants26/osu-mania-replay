@@ -50,7 +50,7 @@ jobs:
       - name: Prepare site
         run: |
           mkdir -p _site
-          cp -r web/index.html web/app.js web/style.css web/fonts web/mania.wasm web/wasm_exec.js _site/
+          cp -r web/index.html web/app.js web/mp4.js web/style.css web/fonts web/mania.wasm web/wasm_exec.js _site/
           touch _site/.nojekyll
 
       - uses: actions/upload-pages-artifact@v3
