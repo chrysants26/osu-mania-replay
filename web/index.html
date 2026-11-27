@@ -12,13 +12,13 @@
 <main id="setup" class="setup">
   <header class="brand">
     <h1>danser <span>mania</span> web</h1>
-    <p>Putar dan rekam replay osu!mania (stable &amp; lazer) langsung di browser. Semua file diproses di perangkatmu, tidak di-upload ke mana pun.</p>
+    <p>Putar dan rekam replay osu!mania (stable &amp; lazer) langsung di browser. Cukup masukkan replay <code>.osr</code> — beatmap-nya diunduh otomatis dari mirror osu!. Replay-mu tidak di-upload ke mana pun.</p>
   </header>
 
   <section id="drop" class="drop">
     <div class="drop-inner">
       <strong>Tarik &amp; lepas file di sini</strong>
-      <span>replay <code>.osr</code> + beatmap <code>.osz</code> atau folder lagu</span>
+      <span>replay <code>.osr</code> (beatmap diunduh otomatis) — atau tambahkan <code>.osz</code> / folder lagu sendiri</span>
       <div class="pick">
         <label class="btn">Pilih replay (.osr)<input id="pickReplay" type="file" accept=".osr" hidden></label>
         <label class="btn">Pilih beatmap (.osz)<input id="pickOsz" type="file" accept=".osz,.zip,.osu" multiple hidden></label>
@@ -35,6 +35,8 @@
     <div class="card" id="mapCard">
       <h2>Beatmap</h2>
       <div id="mapInfo" class="muted">Belum ada beatmap.</div>
+      <div id="dlStatus" class="muted" hidden></div>
+      <button id="btnDownload" class="btn small" hidden>⬇ Unduh beatmap otomatis</button>
       <select id="diffSelect" hidden></select>
     </div>
   </section>
@@ -57,6 +59,11 @@
           <option value="1280x720">1280 × 720</option>
           <option value="1920x1080">1920 × 1080</option>
         </select></label>
+    </div>
+
+    <h3>Beatmap</h3>
+    <div class="grid">
+      <label class="check"><input id="optAutoDownload" type="checkbox"> Unduh beatmap otomatis dari mirror (osu.direct / catboy.best / nerinyan)</label>
     </div>
 
     <h3>Hitsound</h3>

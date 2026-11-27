@@ -121,3 +121,7 @@ input:disabled { opacity: .4; }
 }
 .settings-panel .settings { margin: 0; background: transparent; border: none; }
 .settings-panel .grid { grid-template-columns: 1fr; }
+
+#btnDownload { margin-top: 8px; }
+#dlStatus { margin-top: 6px; }
+#dlStatus.warn { color: var(--gold); }

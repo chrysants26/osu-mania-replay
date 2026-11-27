@@ -24,6 +24,7 @@ const DEFAULTS = {
   down: true, sv: true, hitError: true, counter: true,
   playback: 1, hitsounds: true, hsVolume: 60,
   colWidth: 85, hitPos: 86, keyOverlay: true, hud: true,
+  autoDownload: true,
 };
 
 const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('maniaweb.settings') || '{}'));
@@ -56,7 +57,7 @@ function bindSettings() {
   }
 
   const checks = [['optDown', 'down'], ['optSV', 'sv'], ['optHitError', 'hitError'], ['optCounter', 'counter'],
-    ['optHitsounds', 'hitsounds'], ['optKeyOverlay', 'keyOverlay'], ['optHud', 'hud']];
+    ['optHitsounds', 'hitsounds'], ['optKeyOverlay', 'keyOverlay'], ['optHud', 'hud'], ['optAutoDownload', 'autoDownload']];
 
   for (const [id, key] of checks) {
     const el = $(id);
@@ -144,6 +145,7 @@ async function addFiles(list) {
   showError('');
 
   const errors = [];
+  let newReplay = false;
 
   for (const { name, file } of list) {
     if (IGNORED_EXT.test(name)) continue;
@@ -154,6 +156,7 @@ async function addFiles(list) {
       if (/\.osr$/i.test(name)) {
         state.replay = call('setReplay', bytes);
         state.replayName = name;
+        newReplay = true;
       } else {
         call('addFile', name, bytes);
       }
@@ -165,6 +168,177 @@ async function addFiles(list) {
   if (errors.length) showError(errors.join('\n'));
 
   refresh();
+
+  if (newReplay && settings.autoDownload && !replayMapLoaded()) {
+    await downloadBeatmap();
+  }
+}
+
+// ---------- beatmap download (mirrors of osu.ppy.sh, which itself needs a login to download) ----------
+
+const LOOKUP_MIRRORS = [
+  { name: 'osu.direct', url: md5 => `https://osu.direct/api/v2/md5/${md5}` },
+  { name: 'catboy.best', url: md5 => `https://catboy.best/api/v2/md5/${md5}` },
+];
+
+const DOWNLOAD_MIRRORS = [
+  { name: 'catboy.best', url: id => `https://catboy.best/d/${id}n` },
+  { name: 'osu.direct', url: id => `https://osu.direct/api/d/${id}` },
+  { name: 'nerinyan', url: id => `https://api.nerinyan.moe/d/${id}?nv=1` },
+];
+
+let downloading = false;
+
+function replayMapLoaded() {
+  return !!state.replay && state.maps.some(m => m.md5 === state.replay.md5);
+}
+
+function setDownloadStatus(html, isError) {
+  const el = $('dlStatus');
+  el.hidden = !html;
+  el.className = isError ? 'warn' : 'muted';
+  el.innerHTML = html || '';
+}
+
+function idb() {
+  return new Promise((res, rej) => {
+    const req = indexedDB.open('maniaweb', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('osz');
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  });
+}
+
+async function cacheGet(key) {
+  try {
+    const db = await idb();
+    return await new Promise(res => {
+      const r = db.transaction('osz').objectStore('osz').get(key);
+      r.onsuccess = () => res(r.result || null);
+      r.onerror = () => res(null);
+    });
+  } catch (e) {
+    return null;
+  }
+}
+
+async function cachePut(key, value) {
+  try {
+    const db = await idb();
+    db.transaction('osz', 'readwrite').objectStore('osz').put(value, key);
+  } catch (e) {
+    // private mode etc., caching is optional
+  }
+}
+
+async function lookupSet(md5) {
+  const cached = await cacheGet('md5:' + md5);
+  if (cached) return cached;
+
+  for (const m of LOOKUP_MIRRORS) {
+    try {
+      const res = await fetch(m.url(md5));
+      if (!res.ok) continue;
+
+      const j = await res.json();
+      const id = j.beatmapset_id || (j.beatmapset && j.beatmapset.id);
+      if (id) {
+        cachePut('md5:' + md5, id);
+        return id;
+      }
+    } catch (e) {
+      // try the next mirror
+    }
+  }
+
+  return null;
+}
+
+async function fetchWithProgress(url, onProgress) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+
+  const total = Number(res.headers.get('content-length')) || 0;
+  const reader = res.body.getReader();
+  const parts = [];
+  let got = 0;
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    got += value.length;
+    onProgress(got, total);
+  }
+
+  const out = new Uint8Array(got);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+
+  return out;
+}
+
+async function downloadBeatmap() {
+  if (!state.replay || downloading) return;
+
+  const md5 = state.replay.md5;
+  downloading = true;
+  $('btnDownload').disabled = true;
+  refresh();
+
+  try {
+    setDownloadStatus('Mencari beatmap…');
+
+    const setId = await lookupSet(md5);
+    if (!setId) {
+      setDownloadStatus('Beatmap tidak ditemukan di mirror (mungkin belum di-upload ke osu! atau sudah dihapus). Masukkan .osz secara manual.', true);
+      return;
+    }
+
+    let bytes = null;
+    const cached = await cacheGet('set:' + setId);
+
+    if (cached) {
+      bytes = new Uint8Array(await cached.arrayBuffer());
+    } else {
+      for (const m of DOWNLOAD_MIRRORS) {
+        try {
+          const data = await fetchWithProgress(m.url(setId), (got, total) => {
+            const mb = (got / 1048576).toFixed(1);
+            setDownloadStatus(`Mengunduh beatmap #${setId} dari ${m.name}… ${mb} MB${total ? ' / ' + (total / 1048576).toFixed(1) + ' MB' : ''}`);
+          });
+
+          if (data.length > 4 && data[0] === 0x50 && data[1] === 0x4b) {
+            bytes = data;
+            break;
+          }
+        } catch (e) {
+          // try the next mirror
+        }
+      }
+
+      if (!bytes) {
+        setDownloadStatus('Gagal mengunduh beatmap dari semua mirror. Coba lagi nanti, atau masukkan .osz secara manual.', true);
+        return;
+      }
+
+      cachePut('set:' + setId, new Blob([bytes]));
+    }
+
+    call('addFile', setId + '.osz', bytes);
+    refresh();
+
+    setDownloadStatus(replayMapLoaded()
+      ? ''
+      : 'Beatmap terunduh, tapi versinya beda dengan replay (map sudah di-update sejak replay dibuat). Hasil judgement bisa tidak akurat.', !replayMapLoaded());
+  } finally {
+    downloading = false;
+    $('btnDownload').disabled = false;
+    refresh();
+  }
 }
 
 function refresh() {
@@ -222,8 +396,12 @@ function refresh() {
   }
 
   if (state.replay && !state.maps.some(m => m.md5 === state.replay.md5) && state.maps.length === 0) {
-    mi.innerHTML = `<div class="warn">Masukkan beatmap untuk replay ini (.osz atau folder lagu).</div><div class="muted">MD5: ${esc(state.replay.md5)}</div>`;
+    mi.innerHTML = downloading
+      ? ''
+      : `<div class="warn">Beatmap untuk replay ini belum ada. Unduh otomatis, atau masukkan .osz / folder lagu.</div>`;
   }
+
+  $('btnDownload').hidden = !state.replay || replayMapLoaded();
 
   $('btnPlay').disabled = !cur;
   $('btnRecord').disabled = !cur || !recordSupported();
@@ -248,6 +426,8 @@ function bindInputs() {
       e.target.value = '';
     });
   }
+
+  $('btnDownload').addEventListener('click', () => downloadBeatmap());
 
   $('diffSelect').addEventListener('change', e => {
     state.selected = e.target.value;
