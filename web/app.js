@@ -188,10 +188,41 @@ const LOOKUP_MIRRORS = [
 ];
 
 const DOWNLOAD_MIRRORS = [
-  { name: 'catboy.best', url: id => `https://catboy.best/d/${id}n` },
   { name: 'osu.direct', url: id => `https://osu.direct/api/d/${id}` },
+  { name: 'catboy.best', url: id => `https://catboy.best/d/${id}n` },
   { name: 'nerinyan', url: id => `https://api.nerinyan.moe/d/${id}?nv=1` },
 ];
+
+const isZip = d => d && d.length > 4 && d[0] === 0x50 && d[1] === 0x4b;
+
+// raceDownload downloads from every mirror at once and keeps the first one that finishes.
+// Mirror speed depends a lot on where the user is (and some take seconds before sending anything),
+// so no fixed order is best for everyone; slow mirrors use little bandwidth anyway.
+async function raceDownload(setId, onProgress) {
+  const racers = DOWNLOAD_MIRRORS.map(m => ({ m, ctrl: new AbortController(), got: 0, total: 0 }));
+
+  const report = () => {
+    const r = racers.reduce((a, b) => (b.got > a.got ? b : a));
+    onProgress(r.got, r.total, r.got > 0 ? r.m.name : null);
+  };
+
+  const dones = racers.map(r => fetchWithProgress(r.m.url(setId), (got, total) => {
+    r.got = got;
+    r.total = total;
+    report();
+  }, r.ctrl.signal).then(d => {
+    if (!isZip(d)) throw new Error('not an osz');
+    return { r, d };
+  }));
+
+  try {
+    const { r, d } = await Promise.any(dones);
+    racers.forEach(o => o !== r && o.ctrl.abort());
+    return d;
+  } catch (e) {
+    return null; // every mirror failed
+  }
+}
 
 let downloading = false;
 
@@ -260,8 +291,8 @@ async function lookupSet(md5) {
   return null;
 }
 
-async function fetchWithProgress(url, onProgress) {
-  const res = await fetch(url);
+async function fetchWithProgress(url, onProgress, signal) {
+  const res = await fetch(url, { signal });
   if (!res.ok) throw new Error('HTTP ' + res.status);
 
   const total = Number(res.headers.get('content-length')) || 0;
@@ -310,21 +341,15 @@ async function downloadBeatmap() {
     if (cached) {
       bytes = new Uint8Array(await cached.arrayBuffer());
     } else {
-      for (const m of DOWNLOAD_MIRRORS) {
-        try {
-          const data = await fetchWithProgress(m.url(setId), (got, total) => {
-            const mb = (got / 1048576).toFixed(1);
-            setDownloadStatus(`Mengunduh beatmap #${setId} dari ${m.name}… ${mb} MB${total ? ' / ' + (total / 1048576).toFixed(1) + ' MB' : ''}`);
-          });
+      const started = performance.now();
 
-          if (data.length > 4 && data[0] === 0x50 && data[1] === 0x4b) {
-            bytes = data;
-            break;
-          }
-        } catch (e) {
-          // try the next mirror
-        }
-      }
+      bytes = await raceDownload(setId, (got, total, mirror) => {
+        const mb = (got / 1048576).toFixed(1);
+        const secs = (performance.now() - started) / 1000;
+        const speed = secs > 0.5 ? ` · ${(got / 1048576 / secs).toFixed(2)} MB/s` : '';
+        const from = mirror ? ` (tercepat: ${mirror})` : ' (menghubungi mirror…)';
+        setDownloadStatus(`Mengunduh beatmap #${setId}${from} — ${mb} MB${total ? ' / ' + (total / 1048576).toFixed(1) + ' MB' : ''}${speed}`);
+      });
 
       if (!bytes) {
         setDownloadStatus('Gagal mengunduh beatmap dari semua mirror. Coba lagi nanti, atau masukkan .osz secara manual.', true);
