@@ -1087,8 +1087,8 @@ func (l *launcher) loadReplay(p string) (*knockoutReplay, error) {
 		return nil, fmt.Errorf("failed to parse replay: %s", err)
 	}
 
-	if replay.PlayMode != 0 {
-		return nil, errors.New("only osu!standard mode is supported")
+	if replay.PlayMode != rplpa.OSU && replay.PlayMode != rplpa.MANIA {
+		return nil, errors.New("only osu!standard and osu!mania modes are supported")
 	}
 
 	if replay.ReplayData == nil || len(replay.ReplayData) < 2 {

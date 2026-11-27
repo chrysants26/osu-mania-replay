@@ -1,0 +1,1437 @@
+'use strict';
+
+// danser mania web: osu!mania replay viewer & recorder.
+// Judging is done by danser's Go code compiled to WebAssembly (web/wasm), this file only draws.
+
+const $ = id => document.getElementById(id);
+
+const NEVER = 1e12;
+const MISS = 1, MEH = 2, OK = 3, GOOD = 4, GREAT = 5, PERFECT = 6;
+
+const RESULT_NAMES = ['', 'Miss', '50', '100', '200', '300', 'MAX'];
+const RESULT_COLORS = ['#ffffff', '#ff4d4d', '#b3b3b3', '#5999ff', '#73e659', '#ffd94d', '#bff2ff'];
+
+const COL_A = [235, 237, 245];
+const COL_B = [92, 184, 255];
+const COL_SPECIAL = [255, 199, 64];
+
+const IGNORED_EXT = /\.(mp4|avi|flv|mkv|webm|m4v|mov|wmv)$/i;
+
+// ---------- settings ----------
+
+const DEFAULTS = {
+  scroll: 25, dim: 85, volume: 70, res: '1280x720',
+  down: true, sv: true, hitError: true, counter: true,
+  playback: 1, hitsounds: true, hsVolume: 60,
+  colWidth: 85, hitPos: 86, keyOverlay: true, hud: true,
+};
+
+const settings = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem('maniaweb.settings') || '{}'));
+
+function saveSettings() {
+  localStorage.setItem('maniaweb.settings', JSON.stringify(settings));
+}
+
+function bindSettings() {
+  const ranges = [
+    ['optScroll', 'scroll', 'scrollOut', v => v],
+    ['optDim', 'dim', 'dimOut', v => v + '%'],
+    ['optVolume', 'volume', 'volOut', v => v + '%'],
+    ['optPlayback', 'playback', 'playbackOut', v => v.toFixed(2) + '×'],
+    ['optHsVolume', 'hsVolume', 'hsVolOut', v => v + '%'],
+    ['optColWidth', 'colWidth', 'colWidthOut', v => v + ' px'],
+    ['optHitPos', 'hitPos', 'hitPosOut', v => v + '%'],
+  ];
+
+  for (const [id, key, out, fmt] of ranges) {
+    const el = $(id);
+    el.value = settings[key];
+    $(out).textContent = fmt(settings[key]);
+    el.addEventListener('input', () => {
+      settings[key] = Number(el.value);
+      $(out).textContent = fmt(settings[key]);
+      saveSettings();
+      if (game) game.applySettings();
+    });
+  }
+
+  const checks = [['optDown', 'down'], ['optSV', 'sv'], ['optHitError', 'hitError'], ['optCounter', 'counter'],
+    ['optHitsounds', 'hitsounds'], ['optKeyOverlay', 'keyOverlay'], ['optHud', 'hud']];
+
+  for (const [id, key] of checks) {
+    const el = $(id);
+    el.checked = settings[key];
+    el.addEventListener('change', () => {
+      settings[key] = el.checked;
+      saveSettings();
+      if (game) game.applySettings();
+    });
+  }
+
+  $('optReset').addEventListener('click', () => {
+    const res = settings.res;
+    Object.assign(settings, DEFAULTS, { res });
+    saveSettings();
+
+    for (const [id, key, out, fmt] of ranges) {
+      $(id).value = settings[key];
+      $(out).textContent = fmt(settings[key]);
+    }
+
+    for (const [id, key] of checks) $(id).checked = settings[key];
+
+    if (game) game.applySettings();
+  });
+
+  $('optRes').value = settings.res;
+  $('optRes').addEventListener('change', () => {
+    settings.res = $('optRes').value;
+    saveSettings();
+  });
+}
+
+// ---------- engine ----------
+
+let core = null;
+
+function call(fn, ...args) {
+  const r = core[fn](...args);
+
+  if (r && typeof r === 'object' && !(r instanceof Uint8Array) && r.error) {
+    throw new Error(r.error);
+  }
+
+  return typeof r === 'string' ? JSON.parse(r) : r;
+}
+
+async function loadEngine() {
+  const go = new Go();
+
+  let instance;
+
+  try {
+    ({ instance } = await WebAssembly.instantiateStreaming(fetch('mania.wasm'), go.importObject));
+  } catch (e) {
+    // servers that don't send application/wasm
+    const buf = await (await fetch('mania.wasm')).arrayBuffer();
+    ({ instance } = await WebAssembly.instantiate(buf, go.importObject));
+  }
+
+  go.run(instance);
+
+  if (!window.maniaCore) {
+    await new Promise(res => window.addEventListener('maniacoreready', res, { once: true }));
+  }
+
+  core = window.maniaCore;
+}
+
+// ---------- file handling ----------
+
+const state = {
+  replay: null,   // replay summary from the engine
+  maps: [],       // osu!mania difficulties
+  otherMaps: 0,   // non-mania difficulties found
+  selected: null, // selected .osu path
+};
+
+function showError(msg) {
+  $('error').hidden = !msg;
+  $('error').textContent = msg || '';
+}
+
+async function addFiles(list) {
+  showError('');
+
+  const errors = [];
+
+  for (const { name, file } of list) {
+    if (IGNORED_EXT.test(name)) continue;
+
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+
+      if (/\.osr$/i.test(name)) {
+        state.replay = call('setReplay', bytes);
+        state.replayName = name;
+      } else {
+        call('addFile', name, bytes);
+      }
+    } catch (e) {
+      errors.push(`${name}: ${e.message}`);
+    }
+  }
+
+  if (errors.length) showError(errors.join('\n'));
+
+  refresh();
+}
+
+function refresh() {
+  const all = call('listMaps') || [];
+
+  state.maps = all.filter(m => m.mode === 3).sort((a, b) => a.keys - b.keys || a.version.localeCompare(b.version));
+  state.otherMaps = all.length - state.maps.length;
+
+  // replay card
+  const ri = $('replayInfo');
+
+  if (state.replay) {
+    const r = state.replay;
+    ri.className = '';
+    ri.innerHTML = `<div class="big">${esc(r.player || '(tanpa nama)')}${r.mods ? ' <span class="muted">+' + esc(r.mods) + '</span>' : ''}</div>
+      <div class="muted">${r.lazer ? 'osu!lazer' : 'osu!stable'} · skor ${r.score.toLocaleString('id-ID')} · ${r.maxCombo}x · ${fmtDate(r.timestamp)}</div>`;
+  }
+
+  // map card
+  const mi = $('mapInfo');
+  const sel = $('diffSelect');
+
+  let match = state.replay ? state.maps.find(m => m.md5 === state.replay.md5) : null;
+
+  if (state.replay && !match && state.selected && state.maps.some(m => m.file === state.selected)) {
+    match = null; // keep the user's choice
+  }
+
+  if (match) state.selected = match.file;
+  if (!state.maps.some(m => m.file === state.selected)) state.selected = state.maps[0] ? state.maps[0].file : null;
+
+  sel.hidden = state.maps.length < 2;
+  sel.innerHTML = state.maps.map(m => `<option value="${esc(m.file)}">[${Math.round(m.keys)}K] ${esc(m.version)}${state.replay && m.md5 === state.replay.md5 ? ' ✓ replay' : ''}</option>`).join('');
+  if (state.selected) sel.value = state.selected;
+
+  const cur = state.maps.find(m => m.file === state.selected);
+
+  if (!cur) {
+    mi.className = 'muted';
+    mi.textContent = state.otherMaps ? `Ditemukan ${state.otherMaps} difficulty, tapi bukan osu!mania. Map yang dikonversi belum didukung.` : 'Belum ada beatmap.';
+  } else {
+    mi.className = '';
+
+    let status = '';
+    if (state.replay) {
+      status = cur.md5 === state.replay.md5
+        ? '<div class="ok">✓ Cocok dengan replay</div>'
+        : '<div class="warn">⚠ Difficulty ini tidak cocok dengan replay (versi beatmap beda?). Hasil judgement bisa salah.</div>';
+    } else {
+      status = '<div class="muted">Tanpa replay → autoplay</div>';
+    }
+
+    mi.innerHTML = `<div class="big">${esc(cur.artist)} - ${esc(cur.title)}</div>
+      <div class="muted">[${esc(cur.version)}] ${Math.round(cur.keys)}K · mapper ${esc(cur.creator)}</div>${status}`;
+  }
+
+  if (state.replay && !state.maps.some(m => m.md5 === state.replay.md5) && state.maps.length === 0) {
+    mi.innerHTML = `<div class="warn">Masukkan beatmap untuk replay ini (.osz atau folder lagu).</div><div class="muted">MD5: ${esc(state.replay.md5)}</div>`;
+  }
+
+  $('btnPlay').disabled = !cur;
+  $('btnRecord').disabled = !cur || !recordSupported();
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+function fmtDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return isNaN(d) ? '' : d.toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+function bindInputs() {
+  const fromInput = el => Array.from(el.files).map(f => ({ name: f.webkitRelativePath || f.name, file: f }));
+
+  for (const id of ['pickReplay', 'pickOsz', 'pickFolder']) {
+    $(id).addEventListener('change', e => {
+      addFiles(fromInput(e.target));
+      e.target.value = '';
+    });
+  }
+
+  $('diffSelect').addEventListener('change', e => {
+    state.selected = e.target.value;
+    refresh();
+  });
+
+  const drop = $('drop');
+
+  window.addEventListener('dragover', e => {
+    e.preventDefault();
+    drop.classList.add('over');
+  });
+
+  window.addEventListener('dragleave', e => {
+    if (e.relatedTarget == null) drop.classList.remove('over');
+  });
+
+  window.addEventListener('drop', async e => {
+    e.preventDefault();
+    drop.classList.remove('over');
+
+    if ($('setup').hidden) return;
+
+    const entries = Array.from(e.dataTransfer.items || []).map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+
+    if (entries.length) {
+      const list = [];
+      for (const en of entries) await walkEntry(en, list);
+      addFiles(list);
+    } else {
+      addFiles(Array.from(e.dataTransfer.files).map(f => ({ name: f.name, file: f })));
+    }
+  });
+
+  $('btnPlay').addEventListener('click', () => startGame(false));
+  $('btnRecord').addEventListener('click', () => startGame(true));
+}
+
+async function walkEntry(entry, list) {
+  if (entry.isFile) {
+    const file = await new Promise((res, rej) => entry.file(res, rej));
+    list.push({ name: entry.fullPath.replace(/^\//, ''), file });
+    return;
+  }
+
+  const reader = entry.createReader();
+
+  for (;;) {
+    const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+    if (!batch.length) break;
+    for (const en of batch) await walkEntry(en, list);
+  }
+}
+
+// ---------- game ----------
+
+let game = null;
+
+function mix(c, a) {
+  return `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+}
+
+function bsearch(arr, stride, t) {
+  // index (in records) of the last record with arr[i*stride] <= t, or -1
+  let lo = 0, hi = arr.length / stride - 1, ans = -1;
+
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid * stride] <= t) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  return ans;
+}
+
+function fmtTime(ms) {
+  ms = Math.max(0, ms);
+  const s = Math.floor(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function countsAccuracy(c, lazer) {
+  const total = c[1] + c[2] + c[3] + c[4] + c[5] + c[6];
+  if (!total) return 1;
+
+  if (lazer) {
+    return (50 * c[MEH] + 100 * c[OK] + 200 * c[GOOD] + 300 * c[GREAT] + 305 * c[PERFECT]) / (305 * total);
+  }
+
+  return (50 * c[MEH] + 100 * c[OK] + 200 * c[GOOD] + 300 * (c[GREAT] + c[PERFECT])) / (300 * total);
+}
+
+function gradeFor(acc, c) {
+  if (acc >= 1 || (c[MISS] === 0 && c[MEH] === 0 && c[OK] === 0 && c[GOOD] === 0)) return 'SS';
+  if (acc > 0.95) return 'S';
+  if (acc > 0.9) return 'A';
+  if (acc > 0.8) return 'B';
+  if (acc > 0.7) return 'C';
+  return 'D';
+}
+
+const GRADE_COLORS = { SS: '#ffd94d', S: '#ffd94d', A: '#73e659', B: '#5999ff', C: '#cc73ff', D: '#ff4d4d' };
+
+class Game {
+  constructor(osuFile, a) {
+    this.osuFile = osuFile;
+    this.a = a;
+    this.canvas = $('canvas');
+    this.ctx = this.canvas.getContext('2d', { alpha: false });
+
+    this.speed = a.speed || 1; // mod speed (DT/HT)
+    this.rate = this.speed * settings.playback; // map ms per real ms
+    this.keys = a.keys;
+
+    // notes
+    this.notes = [];
+    for (let i = 0; i < a.notes.length; i += 9) {
+      const n = a.notes;
+      this.notes.push({
+        col: n[i], start: n[i + 1], end: n[i + 2], hold: n[i + 3] === 1,
+        head: n[i + 4], broken: n[i + 5], done: n[i + 6], headRes: n[i + 7], tailRes: n[i + 8],
+      });
+    }
+
+    // key events per column: [time, press, time, press, ...] and press times
+    this.colEvents = Array.from({ length: this.keys }, () => []);
+    this.colPresses = Array.from({ length: this.keys }, () => []);
+    for (let i = 0; i < a.events.length; i += 3) {
+      const c = a.events[i + 1];
+      this.colEvents[c].push(a.events[i], a.events[i + 2]);
+      if (a.events[i + 2] === 1) this.colPresses[c].push(a.events[i]);
+    }
+
+    // judgements & timeline (made monotonic in time for binary search)
+    this.judgements = Float64Array.from(a.judgements);
+    for (let i = 6; i < this.judgements.length; i += 6) {
+      this.judgements[i] = Math.max(this.judgements[i], this.judgements[i - 6]);
+    }
+
+    this.timeline = Float64Array.from(a.timeline);
+    for (let i = 11; i < this.timeline.length; i += 11) {
+      this.timeline[i] = Math.max(this.timeline[i], this.timeline[i - 11]);
+    }
+
+    this.scrollTimes = a.scrollTimes;
+    this.scrollPos = a.scrollPositions;
+    this.scrollSpeeds = a.scrollSpeeds;
+
+    // times (map ms)
+    this.judgeEnd = a.lastEnd + a.windows[MEH] * 1.5;
+    this.resultsStart = this.judgeEnd + 1000 * this.speed;
+    this.endTime = this.resultsStart + 6000 * this.speed;
+
+    this.applySettings();
+
+    this.startTime = a.firstNote - Math.max(2000 * this.speed, this.visibleSpan + 500 * this.speed);
+
+    // clock
+    this.playing = false;
+    this.base = this.startTime;
+    this.perf = performance.now();
+
+    this.bg = null;
+    this.audio = null;
+    this.recorder = null;
+
+    this.lastCombo = 0;
+    this.comboChange = -NEVER;
+  }
+
+  async load() {
+    const a = this.a;
+
+    const audioBytes = a.meta.audio ? call('getFile', this.osuFile, a.meta.audio) : null;
+    if (!audioBytes) throw new Error(`File audio "${a.meta.audio}" tidak ditemukan di beatmap.`);
+
+    const type = /\.ogg$/i.test(a.meta.audio) ? 'audio/ogg' : /\.wav$/i.test(a.meta.audio) ? 'audio/wav' : 'audio/mpeg';
+    this.audioUrl = URL.createObjectURL(new Blob([audioBytes], { type }));
+
+    const audio = new Audio();
+    audio.src = this.audioUrl;
+    audio.preload = 'auto';
+    audio.playbackRate = this.rate;
+    audio.preservesPitch = !a.nightcore;
+    audio.mozPreservesPitch = !a.nightcore;
+    audio.webkitPreservesPitch = !a.nightcore;
+
+    await new Promise((res, rej) => {
+      audio.addEventListener('loadedmetadata', res, { once: true });
+      audio.addEventListener('error', () => rej(new Error('Audio tidak bisa diputar oleh browser ini.')), { once: true });
+      audio.load();
+      setTimeout(res, 5000); // don't hang if metadata is late, duration is read lazily
+    });
+
+    this.audio = audio;
+
+
+    if (a.meta.bg) {
+      const bgBytes = call('getFile', this.osuFile, a.meta.bg);
+      if (bgBytes) {
+        try {
+          this.bg = await createImageBitmap(new Blob([bgBytes]));
+        } catch (e) {
+          this.bg = null;
+        }
+      }
+    }
+
+    await this.loadSamples();
+
+    await document.fonts.load('40px Quicksand');
+  }
+
+  setupAudioGraph() {
+    if (this.actx) return;
+
+    const actx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    const src = actx.createMediaElementSource(this.audio);
+    const gain = actx.createGain();
+
+    src.connect(gain);
+    gain.connect(actx.destination);
+
+    this.recDest = actx.createMediaStreamDestination();
+    gain.connect(this.recDest);
+
+    const hsGain = actx.createGain();
+    hsGain.connect(actx.destination);
+    hsGain.connect(this.recDest);
+
+    this.actx = actx;
+    this.gain = gain;
+    this.hsGain = hsGain;
+    this.applySettings();
+  }
+
+  // ----- hitsounds -----
+
+  async loadSamples() {
+    this.setupAudioGraph();
+    this.samples = new Map();
+
+    const names = new Set();
+    for (const s of this.a.sounds || []) for (let i = 1; i < s.length; i++) names.add(s[i]);
+
+    const decode = bytes => new Promise(res => {
+      const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      this.actx.decodeAudioData(copy, res, () => res(null));
+    });
+
+    for (const name of names) {
+      let buf = null;
+
+      if (!name.startsWith('@')) {
+        const candidates = /\.[a-z0-9]{2,4}$/i.test(name) ? [name] : [name + '.wav', name + '.ogg', name + '.mp3'];
+
+        for (const c of candidates) {
+          const bytes = call('getFile', this.osuFile, c);
+          if (bytes && bytes.length > 44) {
+            buf = await decode(bytes);
+            if (buf) break;
+          }
+        }
+      }
+
+      // no beatmap sample: synthesize one (keysounds that are missing stay silent)
+      if (!buf && (name.startsWith('@') || /-hit(normal|whistle|finish|clap)\d*$/.test(name))) {
+        buf = synthSample(this.actx, name.replace(/^@/, '').replace(/\d+$/, ''));
+      }
+
+      this.samples.set(name, buf);
+    }
+
+    this.presses = Float64Array.from(this.a.presses || []);
+    this.soundTime = -NEVER;
+  }
+
+  playSounds(t) {
+    if (!this.samples || !this.presses.length) return;
+
+    const from = this.soundTime;
+    this.soundTime = t;
+
+    // after a seek or a long stall don't replay everything
+    if (t < from || t - from > 250 * this.rate) return;
+
+    let i = bsearch(this.presses, 3, from) + 1;
+
+    for (; i * 3 < this.presses.length && this.presses[i * 3] <= t; i++) {
+      const note = this.presses[i * 3 + 2];
+      if (note < 0) continue;
+
+      const snd = this.a.sounds[note];
+      if (!snd) continue;
+
+      for (let j = 1; j < snd.length; j++) {
+        const buf = this.samples.get(snd[j]);
+        if (!buf) continue;
+
+        const src = this.actx.createBufferSource();
+        src.buffer = buf;
+
+        const g = this.actx.createGain();
+        g.gain.value = snd[0];
+
+        src.connect(g);
+        g.connect(this.hsGain);
+        src.start();
+      }
+    }
+  }
+
+  applySettings() {
+    this.visibleSpan = 11485 / Math.min(Math.max(settings.scroll, 1), 40) * this.speed;
+    if (this.gain) this.gain.gain.value = settings.volume / 100;
+    if (this.hsGain) this.hsGain.gain.value = settings.hitsounds ? settings.hsVolume / 100 : 0;
+
+    const rate = this.speed * settings.playback;
+
+    if (rate !== this.rate && !this.recorder) {
+      // keep the current position when the rate changes
+      this.base = this.now();
+      this.perf = performance.now();
+      this.rate = rate;
+      if (this.audio) this.audio.playbackRate = rate;
+    }
+  }
+
+  // ----- clock -----
+
+  now() {
+    return this.playing ? this.base + (performance.now() - this.perf) * this.rate : this.base;
+  }
+
+  play() {
+    if (this.playing) return;
+
+    this.setupAudioGraph();
+    if (this.actx.state === 'suspended') this.actx.resume();
+
+    if (this.base >= this.endTime) this.base = this.startTime;
+
+    this.perf = performance.now();
+    this.playing = true;
+    this.syncAudio(true);
+    $('ctlPlay').textContent = '❚❚';
+  }
+
+  pause() {
+    if (!this.playing) return;
+
+    this.base = this.now();
+    this.playing = false;
+    this.audio.pause();
+    $('ctlPlay').textContent = '▶';
+  }
+
+  seek(t) {
+    this.soundTime = -NEVER;
+    this.base = Math.min(Math.max(t, this.startTime), this.endTime);
+    this.perf = performance.now();
+    this.syncAudio(true);
+  }
+
+  syncAudio(force) {
+    const t = this.now();
+    const audio = this.audio;
+
+    const dur = isFinite(audio.duration) ? audio.duration * 1000 : Infinity;
+    const inRange = t >= 0 && t < dur - 50;
+
+    if (!this.playing || !inRange) {
+      if (!audio.paused) audio.pause();
+      return;
+    }
+
+    if (audio.paused) {
+      audio.currentTime = t / 1000;
+      audio.play().catch(() => {});
+      return;
+    }
+
+    const at = audio.currentTime * 1000;
+    const diff = at - t;
+
+    if (force || Math.abs(diff) > 200) {
+      audio.currentTime = t / 1000;
+    } else if (Math.abs(diff) > 15) {
+      // follow the audio smoothly
+      this.base += diff * 0.1;
+    }
+  }
+
+  // ----- recording -----
+
+  startRecording() {
+    const [w, h] = settings.res.split('x').map(Number);
+    this.canvas.width = w;
+    this.canvas.height = h;
+
+    this.setupAudioGraph();
+
+    const stream = this.canvas.captureStream(60);
+    for (const tr of this.recDest.stream.getAudioTracks()) stream.addTrack(tr);
+
+    const mime = pickMime();
+    this.recMime = mime;
+    this.chunks = [];
+
+    this.recorder = new MediaRecorder(stream, {
+      mimeType: mime,
+      videoBitsPerSecond: h >= 1080 ? 12_000_000 : 8_000_000,
+      audioBitsPerSecond: 192_000,
+    });
+
+    this.recorder.ondataavailable = e => {
+      if (e.data && e.data.size) this.chunks.push(e.data);
+    };
+
+    this.recorder.onstop = () => this.saveRecording();
+
+    this.pause();
+    this.seek(this.startTime);
+
+    this.recorder.start(1000);
+    this.play();
+
+    $('recBanner').hidden = false;
+    $('ctlRecord').classList.add('on');
+    $('ctlRecord').textContent = '■ Stop';
+    $('ctlSeek').disabled = true;
+    $('optPlayback').disabled = true;
+  }
+
+  stopRecording() {
+    if (!this.recorder) return;
+
+    const rec = this.recorder;
+    this.recorder = null;
+
+    if (rec.state !== 'inactive') rec.stop();
+
+    this.pause();
+
+    $('recBanner').hidden = true;
+    $('ctlRecord').classList.remove('on');
+    $('ctlRecord').textContent = '● Rekam';
+    $('ctlSeek').disabled = false;
+    $('optPlayback').disabled = false;
+    this.applySettings();
+  }
+
+  saveRecording() {
+    const ext = this.recMime.includes('mp4') ? 'mp4' : 'webm';
+    const blob = new Blob(this.chunks, { type: this.recMime.split(';')[0] });
+    this.chunks = [];
+
+    const m = this.a.meta;
+    const who = this.a.player ? ` (${this.a.player})` : '';
+    const name = `${m.artist} - ${m.title} [${m.version}]${who}.${ext}`.replace(/[\\/:*?"<>|]/g, '_');
+
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+
+  onVisibility() {
+    if (!this.recorder) return;
+
+    // drawing stops in background tabs, pause everything so the video stays in sync
+    if (document.hidden) {
+      if (this.recorder.state === 'recording') this.recorder.pause();
+      this.pause();
+    } else {
+      this.play();
+      if (this.recorder.state === 'paused') this.recorder.resume();
+    }
+  }
+
+  // ----- queries -----
+
+  posAt(t) {
+    if (!settings.sv) return t;
+
+    const ts = this.scrollTimes;
+    let lo = 0, hi = ts.length - 1, i = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (ts[mid] <= t) {
+        i = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    if (i < 0) return this.scrollPos[0] - (ts[0] - t) * this.scrollSpeeds[0];
+
+    return this.scrollPos[i] + (t - ts[i]) * this.scrollSpeeds[i];
+  }
+
+  keyState(c, t) {
+    // returns [isDown, lastChangeTime]
+    const ev = this.colEvents[c];
+    const i = bsearch(ev, 2, t);
+    if (i < 0) return [false, -NEVER];
+    return [ev[i * 2 + 1] === 1, ev[i * 2]];
+  }
+
+  pressCount(c, t) {
+    return bsearch(this.colPresses[c], 1, t) + 1;
+  }
+
+  columnColor(c) {
+    const k = this.keys;
+    if (k % 2 === 1 && c === (k - 1) / 2) return COL_SPECIAL;
+    return Math.min(c, k - 1 - c) % 2 === 0 ? COL_A : COL_B;
+  }
+
+  // ----- drawing -----
+
+  frame() {
+    if (this.playing) this.syncAudio(false);
+
+    let t = this.now();
+
+    if (t >= this.endTime) {
+      t = this.endTime;
+      if (this.recorder) this.stopRecording();
+      this.pause();
+      this.base = this.endTime;
+    }
+
+    if (this.playing) this.playSounds(t);
+    else this.soundTime = t;
+
+    this.draw(t);
+    this.updateControls(t);
+  }
+
+  updateControls(t) {
+    const total = this.endTime - this.startTime;
+    if (!this.seeking) $('ctlSeek').value = Math.round((t - this.startTime) / total * 1000);
+    $('ctlPlay').textContent = this.playing ? '❚❚' : '▶';
+    $('ctlTime').textContent = `${fmtTime((t - this.startTime) / this.speed)} / ${fmtTime(total / this.speed)}`;
+  }
+
+  draw(t) {
+    const ctx = this.ctx;
+    const W = this.canvas.width, H = this.canvas.height;
+    const k = H / 1080;
+    const a = this.a;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+
+    // background
+    if (this.bg) {
+      const s = Math.max(W / this.bg.width, H / this.bg.height);
+      const bw = this.bg.width * s, bh = this.bg.height * s;
+      ctx.drawImage(this.bg, (W - bw) / 2, (H - bh) / 2, bw, bh);
+      ctx.fillStyle = `rgba(0,0,0,${settings.dim / 100})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    // layout
+    const keys = this.keys;
+    const colW = Math.min(settings.colWidth, 1920 * 0.9 / keys) * k;
+    const stageW = colW * keys;
+    const stageX = (W - stageW) / 2;
+    const down = settings.down;
+    const dir = down ? -1 : 1;
+    const hitPos = Math.min(Math.max(settings.hitPos, 50), 100) / 100;
+    const hitY = down ? H * hitPos : H * (1 - hitPos);
+    const travel = down ? hitY : H - hitY;
+    const noteH = 32 * k;
+    const px = travel / this.visibleSpan;
+    const keyAreaTop = down ? hitY : 0;
+    const keyAreaH = down ? H - hitY : hitY;
+
+    // stage
+    ctx.fillStyle = 'rgba(0,0,0,0.85)';
+    ctx.fillRect(stageX, 0, stageW, H);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    for (let c = 1; c < keys; c++) ctx.fillRect(stageX + c * colW - 0.5 * k, 0, 1 * k, H);
+
+    // notes
+    const posT = this.posAt(t);
+    const yOf = time => hitY + dir * (this.posAt(time) - posT) * px;
+    const visible = y => (down ? y > -noteH && y < H + noteH : y < H + noteH && y > -noteH);
+
+    for (const n of this.notes) {
+      if (n.hold) {
+        if (t >= n.done && n.tailRes > MISS) continue;
+      } else if (t >= n.head && n.headRes > MISS) {
+        continue;
+      }
+
+      let yh = yOf(n.start);
+
+      if (!n.hold) {
+        if (!visible(yh)) continue;
+
+        // missed note: keep falling and fade out past the line
+        const past = (yh - hitY) * -dir;
+        const alpha = past > 0 ? Math.max(0, 1 - past / (120 * k)) * 0.6 : 1;
+        if (alpha <= 0) continue;
+
+        this.drawNote(n.col, yh, stageX, colW, noteH, dir, this.columnColor(n.col), alpha);
+        continue;
+      }
+
+      let yt = yOf(n.end);
+
+      // hold note: entirely off screen?
+      if (down ? (yt > H + noteH || yh < -noteH) : (yt < -noteH || yh > H + noteH)) continue;
+
+      const [isDown] = this.keyState(n.col, t);
+      const holding = isDown && t >= n.head && t < n.done;
+      const broken = t >= n.broken;
+
+      if (holding) {
+        yh = down ? Math.min(yh, hitY) : Math.max(yh, hitY);
+        if (down ? yt > yh : yt < yh) yt = yh;
+      }
+
+      const col = broken ? [110, 110, 115] : this.columnColor(n.col);
+      const past = (yt - hitY) * -dir;
+      const alpha = !holding && past > 0 ? Math.max(0, 1 - past / (200 * k)) : 1;
+      if (alpha <= 0) continue;
+
+      // body
+      const bx = stageX + n.col * colW + colW * 0.12;
+      const top = Math.min(yh, yt), bottom = Math.max(yh, yt);
+      ctx.fillStyle = mix(col, 0.55 * alpha);
+      ctx.fillRect(bx, top, colW * 0.76, bottom - top);
+
+      // tail cap
+      ctx.fillStyle = mix(col, 0.9 * alpha);
+      ctx.fillRect(bx, down ? yt - noteH * 0.3 : yt, colW * 0.76, noteH * 0.3);
+
+      // head
+      this.drawNote(n.col, yh, stageX, colW, noteH, dir, col, alpha);
+    }
+
+    // HD / FI lane covers
+    if (a.hidden || a.fadeIn) {
+      const cover = (from, to, solidAtFrom) => {
+        const y1 = hitY + dir * travel * from, y2 = hitY + dir * travel * to;
+        const g = ctx.createLinearGradient(0, y1, 0, y2);
+        g.addColorStop(0, solidAtFrom ? 'rgba(0,0,0,1)' : 'rgba(0,0,0,0)');
+        g.addColorStop(1, solidAtFrom ? 'rgba(0,0,0,0)' : 'rgba(0,0,0,1)');
+        ctx.fillStyle = g;
+        ctx.fillRect(stageX, Math.min(y1, y2), stageW, Math.abs(y2 - y1));
+      };
+
+      if (a.hidden) {
+        ctx.fillStyle = '#000';
+        ctx.fillRect(stageX, down ? hitY - travel * 0.3 : hitY, stageW, travel * 0.3);
+        cover(0.3, 0.5, true);
+      }
+
+      if (a.fadeIn) {
+        cover(0.5, 0.7, false);
+        ctx.fillStyle = '#000';
+        ctx.fillRect(stageX, down ? 0 : hitY + travel * 0.7, stageW, travel * 0.3 + 1);
+      }
+    }
+
+    // column lighting
+    for (let c = 0; c < keys; c++) {
+      const [isDown, changed] = this.keyState(c, t);
+      const fade = isDown ? 1 : Math.max(0, 1 - (t - changed) / this.rate / 150);
+      if (fade <= 0) continue;
+
+      const col = this.columnColor(c);
+      const len = travel * 0.4;
+      const g = ctx.createLinearGradient(0, hitY, 0, hitY + dir * len);
+      g.addColorStop(0, mix(col, 0.3 * fade));
+      g.addColorStop(1, mix(col, 0));
+      ctx.fillStyle = g;
+      ctx.fillRect(stageX + c * colW, down ? hitY - len : hitY, colW, len);
+    }
+
+    // stage borders and judgement line
+    ctx.fillStyle = 'rgba(220,220,230,0.7)';
+    ctx.fillRect(stageX - 3 * k, 0, 3 * k, H);
+    ctx.fillRect(stageX + stageW, 0, 3 * k, H);
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.fillRect(stageX, hitY - 2 * k, stageW, 4 * k);
+
+    // keys
+    for (let c = 0; c < keys && settings.keyOverlay && keyAreaH > 30 * k; c++) {
+      const [isDown] = this.keyState(c, t);
+      const col = this.columnColor(c);
+      const x = stageX + c * colW + 6 * k;
+      const y = keyAreaTop + 10 * k;
+      const w = colW - 12 * k, h = keyAreaH - 20 * k;
+
+      ctx.fillStyle = isDown ? mix(col, 0.85) : (col === COL_B ? 'rgba(27,42,64,1)' : 'rgba(46,47,54,1)');
+      ctx.fillRect(x, y, w, h);
+
+      this.text(String(this.pressCount(c, t)), x + w / 2, y + h / 2, 28 * k, isDown ? '#1a1a22' : '#e8e8ee', 'center', 'middle');
+    }
+
+    // stats at time t
+    const ti = Math.max(0, bsearch(this.timeline, 11, t));
+    const o = ti * 11;
+    const tl = this.timeline;
+    const score = tl[o + 1], combo = tl[o + 2], acc = tl[o + 4];
+    const counts = [0, tl[o + 5], tl[o + 6], tl[o + 7], tl[o + 8], tl[o + 9], tl[o + 10]];
+
+    if (combo !== this.lastCombo) {
+      this.comboChange = t;
+      this.lastCombo = combo;
+    }
+
+    const hudAlpha = t < this.resultsStart ? 1 : Math.max(0, 1 - (t - this.resultsStart) / this.rate / 300);
+    ctx.globalAlpha = hudAlpha;
+
+    // hit error meter
+    if (settings.hitError && hudAlpha > 0) this.drawHitError(t, stageX + stageW / 2, hitY + dir * 60 * k, Math.min(stageW * 0.45, 160 * k), k);
+    ctx.globalAlpha = hudAlpha;
+
+    // judgement popup
+    const ji = bsearch(this.judgements, 6, t);
+    for (let i = ji; i >= 0 && i > ji - 8; i--) {
+      const j = i * 6;
+      if (this.judgements[j + 5] === 1) continue; // combo break only
+
+      const age = (t - this.judgements[j]) / this.rate;
+      if (age < 450) {
+        const res = this.judgements[j + 2];
+        const alpha = age < 300 ? 1 : 1 - (age - 300) / 150;
+        const scale = 1 + 0.25 * Math.max(0, 1 - age / 80);
+        ctx.globalAlpha = alpha * hudAlpha;
+        this.text(RESULT_NAMES[res], stageX + stageW / 2, hitY + dir * travel * 0.51, 72 * k * scale, RESULT_COLORS[res], 'center', 'middle');
+        ctx.globalAlpha = hudAlpha;
+      }
+
+      break;
+    }
+
+    // combo
+    if (combo > 0) {
+      const age = (t - this.comboChange) / this.rate;
+      const scale = 1 + 0.12 * Math.max(0, 1 - age / 100);
+      this.text(String(combo), stageX + stageW / 2, hitY + dir * travel * 0.65, 76 * k * scale, '#ffffff', 'center', 'middle');
+    }
+
+    ctx.globalAlpha = 1;
+
+    // HUD
+    if (hudAlpha > 0) {
+      ctx.globalAlpha = hudAlpha;
+
+      const right = W - 24 * k;
+
+      if (settings.hud) {
+      this.digits(String(Math.round(score)).padStart(8, '0'), right, 20 * k, 72 * k, '#fff', 'right');
+      this.text((acc * 100).toFixed(2) + '%', right, 100 * k, 40 * k, '#fff', 'right', 'top');
+
+      const mods = a.mods ? ' +' + a.mods : '';
+      this.text((a.player || '') + mods, 24 * k, 20 * k, 36 * k, '#fff', 'left', 'top');
+      this.text(`${a.meta.artist} - ${a.meta.title} [${a.meta.version}]`, 24 * k, 62 * k, 24 * k, 'rgba(204,204,204,0.85)', 'left', 'top');
+      this.text(`${keys}K  OD ${a.od.toFixed(1)}${a.lazer ? '  · lazer' : ''}`, 24 * k, 92 * k, 24 * k, 'rgba(204,204,204,0.85)', 'left', 'top');
+
+      // progress
+      const p = Math.min(Math.max((t - a.firstNote) / (a.lastEnd - a.firstNote), 0), 1);
+      ctx.fillStyle = 'rgba(255,255,255,0.15)';
+      ctx.fillRect(0, 0, W, 5 * k);
+      ctx.fillStyle = 'rgba(255,255,255,0.8)';
+      ctx.fillRect(0, 0, W * p, 5 * k);
+      }
+
+      if (settings.counter) {
+        let y = H / 2 - 120 * k;
+        for (let r = PERFECT; r >= MISS; r--) {
+          ctx.fillStyle = 'rgba(0,0,0,0.45)';
+          ctx.fillRect(right - 190 * k, y, 190 * k, 38 * k);
+          this.text(RESULT_NAMES[r], right - 180 * k, y + 19 * k, 26 * k, RESULT_COLORS[r], 'left', 'middle');
+          this.text(String(counts[r]), right - 10 * k, y + 19 * k, 26 * k, '#fff', 'right', 'middle');
+          y += 42 * k;
+        }
+
+        ctx.fillStyle = 'rgba(0,0,0,0.45)';
+        ctx.fillRect(right - 190 * k, y, 190 * k, 38 * k);
+        this.text('Combo', right - 180 * k, y + 19 * k, 26 * k, '#fff', 'left', 'middle');
+        this.text(tl[o + 3] + 'x', right - 10 * k, y + 19 * k, 26 * k, '#fff', 'right', 'middle');
+      }
+
+      ctx.globalAlpha = 1;
+    }
+
+    // results
+    if (t > this.resultsStart) {
+      this.drawResults(Math.min(1, (t - this.resultsStart) / this.rate / 500), W, H, k);
+    }
+  }
+
+  drawNote(c, y, stageX, colW, noteH, dir, col, alpha) {
+    const ctx = this.ctx;
+    const x = stageX + c * colW + 2;
+    const top = dir < 0 ? y - noteH : y;
+
+    ctx.fillStyle = mix(col, alpha);
+    ctx.fillRect(x, top, colW - 4, noteH);
+  }
+
+  drawHitError(t, cx, cy, half, k) {
+    const ctx = this.ctx;
+    const base = ctx.globalAlpha;
+    const w = this.a.windows;
+    const scale = half / w[MEH];
+
+    for (let r = MEH; r <= PERFECT; r++) {
+      const hw = w[r] * scale;
+      ctx.fillStyle = RESULT_COLORS[r];
+      ctx.globalAlpha = 0.55 * base;
+      ctx.fillRect(cx - hw, cy - 2 * k, hw * 2, 4 * k);
+    }
+
+    ctx.globalAlpha = base;
+
+    const ji = bsearch(this.judgements, 6, t);
+    for (let i = ji; i >= 0; i--) {
+      const j = i * 6;
+      const age = (t - this.judgements[j]) / this.rate;
+      if (age > 4000) break;
+
+      const off = this.judgements[j + 3];
+      if (this.judgements[j + 5] === 1 || off >= NEVER / 2) continue;
+
+      const res = this.judgements[j + 2];
+      const x = cx + Math.max(-half, Math.min(half, (this.judgements[j + 4] === 1 && this.a.lazer ? off / 1.5 : off) * scale));
+
+      ctx.globalAlpha = Math.max(0, 1 - age / 4000) * 0.9 * base;
+      ctx.fillStyle = RESULT_COLORS[res];
+      ctx.fillRect(x - 1.5 * k, cy - 12 * k, 3 * k, 24 * k);
+    }
+
+    ctx.globalAlpha = base;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(cx - 1.5 * k, cy - 16 * k, 3 * k, 32 * k);
+  }
+
+  drawResults(alpha, W, H, k) {
+    const ctx = this.ctx;
+    const a = this.a;
+
+    let counts = a.finalCounts, score = a.finalScore, maxCombo = a.finalCombo;
+    let acc = countsAccuracy(counts, a.lazer);
+
+    if (a.hasReplay) {
+      counts = a.replay.counts;
+      score = a.replay.score;
+      maxCombo = a.replay.maxCombo;
+      acc = countsAccuracy(counts, a.lazer);
+    }
+
+    ctx.globalAlpha = alpha;
+
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, W, H);
+
+    const w = 760 * k, h = 640 * k;
+    const x = (W - w) / 2, y = (H - h) / 2;
+
+    ctx.fillStyle = 'rgba(20,20,28,0.92)';
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = mix(COL_B, 1);
+    ctx.fillRect(x, y, w, 6 * k);
+
+    const dim = 'rgba(191,191,191,1)';
+
+    this.text(`${a.meta.artist} - ${a.meta.title}`, x + 40 * k, y + 40 * k, 34 * k, '#fff', 'left', 'top', w - 80 * k);
+    this.text(`[${a.meta.version}]  ${a.keys}K`, x + 40 * k, y + 82 * k, 26 * k, dim, 'left', 'top');
+
+    let played = 'Played';
+    if (a.player && a.hasReplay) played += ' by ' + a.player;
+    if (a.hasReplay && a.replay.timestamp) played += ' on ' + fmtDate(a.replay.timestamp);
+    if (!a.hasReplay) played = 'Autoplay';
+    this.text(played, x + 40 * k, y + 116 * k, 22 * k, dim, 'left', 'top');
+
+    const grade = gradeFor(acc, counts);
+    this.text(grade, x + w - 60 * k, y + 200 * k, 150 * k, GRADE_COLORS[grade], 'center', 'middle');
+
+    this.digits(String(score).padStart(8, '0'), x + 40 * k, y + 170 * k, 80 * k, '#fff', 'left');
+
+    const order = [PERFECT, GREAT, GOOD, OK, MEH, MISS];
+    order.forEach((r, i) => {
+      const cx = x + 40 * k + (i % 3) * 230 * k;
+      const cy = y + 290 * k + Math.floor(i / 3) * 80 * k;
+      this.text(RESULT_NAMES[r], cx, cy, 30 * k, RESULT_COLORS[r], 'left', 'top');
+      this.text(String(counts[r]), cx + 90 * k, cy, 30 * k, '#fff', 'left', 'top');
+    });
+
+    this.text('Accuracy', x + 40 * k, y + h - 110 * k, 30 * k, dim, 'left', 'top');
+    this.text((acc * 100).toFixed(2) + '%', x + 40 * k, y + h - 70 * k, 40 * k, '#fff', 'left', 'top');
+    this.text('Max Combo', x + 300 * k, y + h - 110 * k, 30 * k, dim, 'left', 'top');
+    this.text(maxCombo + 'x', x + 300 * k, y + h - 70 * k, 40 * k, '#fff', 'left', 'top');
+    this.text('Mods', x + 560 * k, y + h - 110 * k, 30 * k, dim, 'left', 'top');
+    this.text(a.mods || 'NM', x + 560 * k, y + h - 70 * k, 40 * k, '#fff', 'left', 'top');
+
+    ctx.globalAlpha = 1;
+  }
+
+  // digits draws a number with fixed-width digits so it doesn't wobble while counting
+  digits(s, x, y, size, color, align) {
+    const ctx = this.ctx;
+    ctx.font = `700 ${Math.round(size)}px Quicksand, sans-serif`;
+    const adv = ctx.measureText('0').width * 1.02;
+    const start = align === 'right' ? x - adv * s.length : x;
+
+    ctx.fillStyle = color;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+
+    for (let i = 0; i < s.length; i++) ctx.fillText(s[i], start + adv * (i + 0.5), y);
+  }
+
+  text(s, x, y, size, color, align, baseline, maxWidth) {
+    const ctx = this.ctx;
+    ctx.font = `700 ${Math.round(size)}px Quicksand, sans-serif`;
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.textBaseline = baseline;
+    if (maxWidth) ctx.fillText(s, x, y, maxWidth);
+    else ctx.fillText(s, x, y);
+  }
+
+  dispose() {
+    this.stopRecording();
+    if (this.audio) {
+      this.audio.pause();
+      this.audio.src = '';
+    }
+    if (this.actx) this.actx.close();
+    if (this.audioUrl) URL.revokeObjectURL(this.audioUrl);
+  }
+}
+
+// synthSample makes a small original hit sound for maps that rely on skin samples.
+// kind is e.g. "normal-hitnormal", "soft-hitclap", "drum-hitfinish".
+function synthSample(actx, kind) {
+  const [set, hit] = kind.split('-');
+  const sr = actx.sampleRate;
+
+  const make = (seconds, fn) => {
+    const n = Math.floor(sr * seconds);
+    const buf = actx.createBuffer(1, n, sr);
+    const d = buf.getChannelData(0);
+    let lp = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      d[i] = fn(t, () => (lp = lp * 0.6 + (Math.random() * 2 - 1) * 0.4));
+    }
+    return buf;
+  };
+
+  const tone = { normal: 1150, soft: 700, drum: 190 }[set] || 1150;
+
+  switch (hit) {
+    case 'hitwhistle':
+      return make(0.16, t => 0.22 * Math.sin(2 * Math.PI * (tone * 2.2) * t) * Math.exp(-t / 0.045));
+    case 'hitfinish':
+      return make(0.5, (t, noise) => 0.28 * noise() * Math.exp(-t / 0.12) + 0.12 * Math.sin(2 * Math.PI * tone * 0.75 * t) * Math.exp(-t / 0.08));
+    case 'hitclap':
+      return make(0.12, (t, noise) => 0.35 * noise() * (Math.exp(-t / 0.02) + 0.6 * Math.exp(-Math.max(0, t - 0.012) / 0.03) * (t > 0.012 ? 1 : 0)));
+    default: {
+      const decay = set === 'drum' ? 0.05 : set === 'soft' ? 0.035 : 0.025;
+      return make(0.12, (t, noise) => {
+        const f = tone * (1 + 0.5 * Math.exp(-t / 0.004));
+        return 0.42 * Math.sin(2 * Math.PI * f * t) * Math.exp(-t / decay) + (set === 'soft' ? 0.04 : 0.12) * noise() * Math.exp(-t / 0.006);
+      });
+    }
+  }
+}
+
+function recordSupported() {
+  return typeof MediaRecorder !== 'undefined' && !!HTMLCanvasElement.prototype.captureStream && !!pickMime();
+}
+
+function pickMime() {
+  const candidates = [
+    'video/mp4;codecs=avc1.640028,mp4a.40.2',
+    'video/mp4;codecs=avc1,mp4a.40.2',
+    'video/mp4',
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+  ];
+
+  return candidates.find(m => MediaRecorder.isTypeSupported(m)) || '';
+}
+
+// ---------- screens ----------
+
+let rafId = 0;
+
+async function startGame(record, startAt) {
+  showError('');
+
+  if (!state.selected) return;
+
+  $('btnPlay').disabled = $('btnRecord').disabled = true;
+  $('loading').hidden = false;
+  $('loading').textContent = 'Menyiapkan replay…';
+
+  try {
+    const a = call('analyze', state.selected);
+
+    if (game) game.dispose();
+    game = new Game(state.selected, a);
+    await game.load();
+  } catch (e) {
+    showError(e.message);
+    $('loading').hidden = true;
+    refresh();
+    return;
+  }
+
+  $('loading').hidden = true;
+  $('setup').hidden = true;
+  $('player').hidden = false;
+
+  game.canvas.width = 1920;
+  game.canvas.height = 1080;
+
+  cancelAnimationFrame(rafId);
+  const loop = () => {
+    if (!game) return;
+    game.frame();
+    rafId = requestAnimationFrame(loop);
+  };
+  rafId = requestAnimationFrame(loop);
+
+  if (startAt != null) {
+    game.seek(startAt);
+    game.frame();
+    return;
+  }
+
+  if (record) game.startRecording();
+  else game.play();
+}
+
+function toggleSettingsPanel(open) {
+  const panel = $('settingsPanel');
+  const card = $('settingsCard');
+
+  if (open === undefined) open = panel.hidden;
+
+  if (open) {
+    panel.appendChild(card);
+    panel.hidden = false;
+  } else {
+    $('settingsHome').after(card);
+    panel.hidden = true;
+  }
+}
+
+function backToSetup() {
+  toggleSettingsPanel(false);
+  cancelAnimationFrame(rafId);
+  if (game) game.dispose();
+  game = null;
+
+  if (document.fullscreenElement) document.exitFullscreen();
+
+  $('player').hidden = true;
+  $('setup').hidden = false;
+  refresh();
+}
+
+function bindPlayer() {
+  $('ctlBack').addEventListener('click', backToSetup);
+
+  $('ctlPlay').addEventListener('click', () => {
+    if (!game || game.recorder) return;
+    game.playing ? game.pause() : game.play();
+  });
+
+  const seek = $('ctlSeek');
+  seek.addEventListener('input', () => {
+    if (!game || game.recorder) return;
+    game.seeking = true;
+    game.seek(game.startTime + (game.endTime - game.startTime) * seek.value / 1000);
+  });
+  seek.addEventListener('change', () => {
+    if (game) game.seeking = false;
+  });
+
+  $('ctlSettings').addEventListener('click', () => toggleSettingsPanel());
+
+  $('ctlRecord').addEventListener('click', () => {
+    if (!game) return;
+
+    if (game.recorder) {
+      game.stopRecording();
+    } else if (recordSupported()) {
+      game.startRecording();
+    } else {
+      alert('Browser ini tidak mendukung perekaman canvas. Coba Chrome, Edge, atau Firefox versi terbaru.');
+    }
+  });
+
+  $('ctlFull').addEventListener('click', () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else $('player').requestFullscreen();
+  });
+
+  document.addEventListener('keydown', e => {
+    if (!game || $('player').hidden || game.recorder) return;
+    if (e.target.tagName === 'SELECT') return;
+
+    if (e.code === 'Space') {
+      e.preventDefault();
+      game.playing ? game.pause() : game.play();
+    } else if (e.code === 'ArrowRight') {
+      game.seek(game.now() + 5000 * game.speed);
+    } else if (e.code === 'ArrowLeft') {
+      game.seek(game.now() - 5000 * game.speed);
+    } else if (e.code === 'Escape' && !$('settingsPanel').hidden) {
+      toggleSettingsPanel(false);
+    } else if (e.code === 'Escape' && !document.fullscreenElement) {
+      backToSetup();
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (game) game.onVisibility();
+  });
+}
+
+// Loads files given as ?osr=URL&map=URL (repeatable) & optionally t=ms (paused at that time). Used for testing.
+async function loadFromQuery() {
+  const q = new URLSearchParams(location.search);
+  const urls = [...q.getAll('osr'), ...q.getAll('map')];
+  if (!urls.length) return;
+
+  const list = [];
+  for (const u of urls) {
+    const res = await fetch(u);
+    if (!res.ok) throw new Error(`${u}: HTTP ${res.status}`);
+    const name = decodeURIComponent(u.split('/').pop().split('?')[0]);
+    list.push({ name, file: await res.blob() });
+  }
+
+  await addFiles(list);
+
+  if (q.has('t')) {
+    for (const [k, v] of q) if (k in settings && k !== 'res') settings[k] = typeof DEFAULTS[k] === 'boolean' ? v === '1' : Number(v);
+    await startGame(false, Number(q.get('t')));
+    document.title = 'ready';
+  }
+}
+
+async function main() {
+  bindSettings();
+  bindInputs();
+  bindPlayer();
+
+  try {
+    await loadEngine();
+    $('loading').hidden = true;
+    await loadFromQuery();
+  } catch (e) {
+    $('loading').hidden = true;
+    showError('Gagal memuat: ' + e.message);
+  }
+}
+
+main();

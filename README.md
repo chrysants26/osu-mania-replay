@@ -2,6 +2,16 @@
   <img width="500px" src="assets/textures/coinbig.png"/>
 </p>
 
+> **osu-mania-replay fork** — this fork of [danser-go](https://github.com/Wieku/danser-go) adds osu!mania support:
+>
+> - **Desktop (danser-cli / danser):** render and record osu!mania replays from osu!stable and osu!lazer, or autoplay mania maps.
+>   Judgements, combo and score are checked against the values saved in the replays.
+> - **Web viewer (`web/`):** watch and record osu!mania replays in the browser, with danser's judging compiled to WebAssembly.
+>   Load a `.osr` plus the beatmap (`.osz` or song folder); everything stays on your device.
+>   It is deployed to GitHub Pages by `.github/workflows/pages.yml`.
+>
+> Not supported yet: converted (std → mania) maps, playing mania yourself, mania knockout and mania skins.
+
 # danser-go
 
 [![GitHub release](https://img.shields.io/github/release/wieku/danser-go.svg)](https://github.com/Wieku/danser-go/releases/latest)

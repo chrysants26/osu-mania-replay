@@ -33,6 +33,7 @@ type Config struct {
 	Playfield   *playfield   `icon:"\uF43C"`                   // chess-board
 	CursorDance *cursorDance `icon:"\uE599"`                   // worm
 	Knockout    *knockout    `icon:"\uF0CB"`                   // list-ol
+	Mania       *mania       `icon:"\uF0DB"`                   // table-columns
 	Recording   *recording   `icon:"\uF03D"`                   // video
 	Debug       *debug       `icon:"\uF188"`                   // bug
 	Dance       *danceOld    `json:",omitempty" icon:"\uF5B7"`
@@ -51,6 +52,7 @@ type CombinedConfig struct {
 	Playfield   *playfield   `icon:"\uF43C"`                                               // chess-board
 	CursorDance *cursorDance `icon:"\uE599"`                                               // worm
 	Knockout    *knockout    `icon:"\uF0CB"`                                               // list-ol
+	Mania       *mania       `icon:"\uF0DB"`                                               // table-columns
 	Recording   *recording   `icon:"\uF03D"`                                               // video
 	Debug       *debug       `icon:"\uF188"`                                               // bug
 }
@@ -100,6 +102,7 @@ func NewConfigFile() *Config {
 		Playfield:   initPlayfield(),
 		CursorDance: initCursorDance(),
 		Knockout:    initKnockout(),
+		Mania:       initMania(),
 		Recording:   initRecording(),
 		Debug:       initDebug(),
 	}
@@ -228,6 +231,7 @@ func (config *Config) attachToGlobals() {
 	Playfield = config.Playfield
 	CursorDance = config.CursorDance
 	Knockout = config.Knockout
+	Mania = config.Mania
 	Recording = config.Recording
 	Debug = config.Debug
 }
@@ -246,6 +250,7 @@ func (config *Config) GetCombined() *CombinedConfig {
 		Playfield:   config.Playfield,
 		CursorDance: config.CursorDance,
 		Knockout:    config.Knockout,
+		Mania:       config.Mania,
 		Recording:   config.Recording,
 		Debug:       config.Debug,
 	}

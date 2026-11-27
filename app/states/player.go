@@ -680,6 +680,10 @@ func (player *Player) GetTimeOffset() float64 {
 	return player.progressMsF - player.startOffset
 }
 
+func (player *Player) GetRunningTime() float64 {
+	return player.RunningTime
+}
+
 func (player *Player) updateMain(delta float64) {
 	player.realTime += delta
 

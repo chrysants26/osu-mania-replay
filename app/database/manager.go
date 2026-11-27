@@ -176,7 +176,7 @@ func LoadBeatmaps(skipDatabaseCheck bool, importListener ImportListener) []*beat
 	stdMaps := make([]*beatmap.BeatMap, 0, len(allMaps)/2)
 
 	for _, b := range allMaps {
-		if b.Mode == 0 {
+		if b.Mode == 0 || b.Mode == 3 { // osu!standard and osu!mania
 			stdMaps = append(stdMaps, b)
 		}
 	}

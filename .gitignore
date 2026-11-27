@@ -21,3 +21,7 @@ danser-core.*
 libdanser*
 api.txt
 *.osr
+
+# mania web viewer build outputs (built by .github/workflows/pages.yml)
+/web/mania.wasm
+/web/wasm_exec.js

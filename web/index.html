@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>danser mania web — osu!mania replay viewer</title>
+<meta name="description" content="Putar dan rekam replay osu!mania (stable & lazer) langsung di browser.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<main id="setup" class="setup">
+  <header class="brand">
+    <h1>danser <span>mania</span> web</h1>
+    <p>Putar dan rekam replay osu!mania (stable &amp; lazer) langsung di browser. Semua file diproses di perangkatmu, tidak di-upload ke mana pun.</p>
+  </header>
+
+  <section id="drop" class="drop">
+    <div class="drop-inner">
+      <strong>Tarik &amp; lepas file di sini</strong>
+      <span>replay <code>.osr</code> + beatmap <code>.osz</code> atau folder lagu</span>
+      <div class="pick">
+        <label class="btn">Pilih replay (.osr)<input id="pickReplay" type="file" accept=".osr" hidden></label>
+        <label class="btn">Pilih beatmap (.osz)<input id="pickOsz" type="file" accept=".osz,.zip,.osu" multiple hidden></label>
+        <label class="btn">Pilih folder lagu<input id="pickFolder" type="file" webkitdirectory multiple hidden></label>
+      </div>
+    </div>
+  </section>
+
+  <section class="status">
+    <div class="card" id="replayCard">
+      <h2>Replay</h2>
+      <div id="replayInfo" class="muted">Belum ada replay. Tanpa replay, map diputar sebagai autoplay.</div>
+    </div>
+    <div class="card" id="mapCard">
+      <h2>Beatmap</h2>
+      <div id="mapInfo" class="muted">Belum ada beatmap.</div>
+      <select id="diffSelect" hidden></select>
+    </div>
+  </section>
+
+  <span id="settingsHome" hidden></span>
+  <section class="card settings" id="settingsCard">
+    <div class="settings-head">
+      <h2>Pengaturan</h2>
+      <button id="optReset" class="link" type="button">Reset ke default</button>
+    </div>
+
+    <h3>Putar</h3>
+    <div class="grid">
+      <label>Kecepatan putar <output id="playbackOut"></output>
+        <input id="optPlayback" type="range" min="0.5" max="2" step="0.05"></label>
+      <label>Volume musik <output id="volOut"></output>
+        <input id="optVolume" type="range" min="0" max="100" step="5"></label>
+      <label>Resolusi rekaman
+        <select id="optRes">
+          <option value="1280x720">1280 × 720</option>
+          <option value="1920x1080">1920 × 1080</option>
+        </select></label>
+    </div>
+
+    <h3>Hitsound</h3>
+    <div class="grid">
+      <label class="check"><input id="optHitsounds" type="checkbox"> Hitsound aktif</label>
+      <label>Volume hitsound <output id="hsVolOut"></output>
+        <input id="optHsVolume" type="range" min="0" max="100" step="5"></label>
+    </div>
+
+    <h3>Tampilan</h3>
+    <div class="grid">
+      <label>Scroll speed <output id="scrollOut"></output>
+        <input id="optScroll" type="range" min="1" max="40" step="1"></label>
+      <label>Background dim <output id="dimOut"></output>
+        <input id="optDim" type="range" min="0" max="100" step="5"></label>
+      <label>Lebar kolom <output id="colWidthOut"></output>
+        <input id="optColWidth" type="range" min="50" max="140" step="5"></label>
+      <label>Posisi judgement line <output id="hitPosOut"></output>
+        <input id="optHitPos" type="range" min="60" max="95" step="1"></label>
+      <label class="check"><input id="optDown" type="checkbox"> Downscroll</label>
+      <label class="check"><input id="optSV" type="checkbox"> Pakai scroll velocity (SV) map</label>
+      <label class="check"><input id="optKeyOverlay" type="checkbox"> Overlay tombol + jumlah tekan</label>
+      <label class="check"><input id="optHud" type="checkbox"> Skor, akurasi &amp; info map</label>
+      <label class="check"><input id="optHitError" type="checkbox"> Hit error meter</label>
+      <label class="check"><input id="optCounter" type="checkbox"> Judgement counter</label>
+    </div>
+  </section>
+
+  <div class="actions">
+    <button id="btnPlay" class="btn primary" disabled>▶ Putar</button>
+    <button id="btnRecord" class="btn record" disabled>● Rekam video</button>
+  </div>
+
+  <p id="error" class="error" hidden></p>
+  <p id="loading" class="muted">Memuat engine…</p>
+
+  <footer>
+    Judgement osu!stable &amp; lazer dari <a href="https://github.com/Wieku/danser-go">danser-go</a> (GPL-3.0). Bukan produk resmi osu!.
+  </footer>
+</main>
+
+<section id="player" class="player" hidden>
+  <div class="stage-wrap"><canvas id="canvas" width="1920" height="1080"></canvas></div>
+  <div class="controls">
+    <button id="ctlBack" class="icon" title="Kembali">✕</button>
+    <button id="ctlPlay" class="icon" title="Play/Pause (spasi)">❚❚</button>
+    <span id="ctlTime" class="time">0:00 / 0:00</span>
+    <input id="ctlSeek" type="range" min="0" max="1000" value="0">
+    <button id="ctlSettings" class="icon" title="Pengaturan">⚙</button>
+    <button id="ctlRecord" class="btn record small">● Rekam</button>
+    <button id="ctlFull" class="icon" title="Layar penuh">⛶</button>
+  </div>
+  <div id="settingsPanel" class="settings-panel" hidden></div>
+  <div id="recBanner" class="rec-banner" hidden>● Merekam — biarkan tab ini tetap terbuka &amp; terlihat sampai selesai</div>
+</section>
+
+<script src="wasm_exec.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

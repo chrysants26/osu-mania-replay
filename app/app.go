@@ -197,6 +197,7 @@ func run() {
 		}
 
 		modsParsed := difficulty2.ParseMods(*mods)
+		replayMode := int8(-1)
 		var modsNew []rplpa.ModInfo = nil
 
 		if *replay != "" {
@@ -210,13 +211,15 @@ func run() {
 				panic(err)
 			}
 
-			if rp.PlayMode != 0 {
-				panic("Modes other than osu!standard are not supported")
+			if rp.PlayMode != rplpa.OSU && rp.PlayMode != rplpa.MANIA {
+				panic("Only osu!standard and osu!mania replays are supported")
 			}
 
 			if rp.ReplayData == nil || len(rp.ReplayData) < 2 {
 				panic("Replay is missing input data")
 			}
+
+			replayMode = rp.PlayMode
 
 			*md5 = rp.BeatmapMD5
 			*id = -1
@@ -578,9 +581,27 @@ func run() {
 		}
 
 		beatmap.ParseTimingPointsAndPauses(beatMap)
-		beatmap.ParseObjects(beatMap, false, true)
-		beatMap.LoadCustomSamples()
-		player = states.NewPlayer(beatMap)
+
+		if beatMap.Mode == 3 {
+			if settings.PLAY {
+				panic("Playing osu!mania maps is not supported yet, only replays and autoplay")
+			}
+
+			if settings.KNOCKOUT && settings.REPLAY == "" && !allowDA {
+				panic("Knockout mode is not supported for osu!mania maps, use -replay instead")
+			}
+
+			beatMap.LoadCustomSamples()
+			player = states.NewManiaPlayer(beatMap, settings.REPLAY)
+		} else {
+			if replayMode == rplpa.MANIA {
+				panic("osu!mania replay requires an osu!mania beatmap (converted maps are not supported)")
+			}
+
+			beatmap.ParseObjects(beatMap, false, true)
+			beatMap.LoadCustomSamples()
+			player = states.NewPlayer(beatMap)
+		}
 
 		if !settings.RECORD {
 			gcontext.Restore()
@@ -627,7 +648,7 @@ func mainLoopRecord() {
 	deltaSumF := fpsDelta
 	deltaSumA := 0.0
 
-	p, _ := player.(*states.Player)
+	p := player.(states.Playable)
 
 	lastCount := int64(0)
 	lastRealTime := qpc.GetMilliTimeF()
@@ -664,12 +685,12 @@ func mainLoopRecord() {
 				count++
 
 				timeOffset := p.GetTimeOffset()
-				progress = int(math.Round(timeOffset / p.RunningTime * 100))
+				progress = int(math.Round(timeOffset / p.GetRunningTime() * 100))
 
 				if (preciseProgress || progress%5 == 0) && lastProgress != progress {
 					speed := float64(count-lastCount) * (1000 / fps) / (qpc.GetMilliTimeF() - lastRealTime)
 
-					eta := int((p.RunningTime - timeOffset) / 1000 / speed)
+					eta := int((p.GetRunningTime() - timeOffset) / 1000 / speed)
 
 					etaText := util.FormatSeconds(eta)
 
@@ -704,7 +725,7 @@ func mainLoopSS() {
 		fbo = buffer.NewFrameMultisampleScreen(w, h, false, 0)
 	})
 
-	p, _ := player.(*states.Player)
+	p := player.(states.Playable)
 
 	for !p.Update(1) {
 		if p.GetTime() >= screenshotTime*1000 {

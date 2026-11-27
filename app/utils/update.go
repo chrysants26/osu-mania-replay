@@ -80,7 +80,7 @@ const (
 )
 
 func CheckForUpdate() (UpdateStatus, string, error) {
-	if build.Stream != "Release" || strings.Contains(build.VERSION, "dev") { // false positive, those are changed during compile
+	if build.Stream != "Release" || strings.Contains(build.VERSION, "dev") || strings.Contains(build.VERSION, "mania") { // mania fork: never offer upstream builds // false positive, those are changed during compile
 		return Ignored, "", nil
 	}
 
