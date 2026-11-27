@@ -863,14 +863,34 @@ class Game {
 
   // ----- recording -----
 
-  startRecording() {
+  async startRecording() {
     const [w, h] = settings.res.split('x').map(Number);
     this.canvas.width = w;
     this.canvas.height = h;
 
     this.setupAudioGraph();
 
-    const stream = this.canvas.captureStream(settings.fps === 30 ? 30 : 60);
+    const fps = settings.fps === 30 ? 30 : 60;
+
+    this.pause();
+    this.seek(this.startTime);
+    this.draw(this.startTime);
+
+    if (WcRecorder.supported()) {
+      try {
+        const rec = new WcRecorder(this.canvas, this.recDest.stream.getAudioTracks()[0], fps);
+        await rec.start();
+        rec.onstop = blob => this.saveBlob(blob, 'mp4');
+        this.recMime = 'video/mp4';
+        this.recorder = rec;
+        this.afterRecordStart();
+        return;
+      } catch (e) {
+        console.warn('WebCodecs recording unavailable, using MediaRecorder:', e);
+      }
+    }
+
+    const stream = this.canvas.captureStream(fps);
     for (const tr of this.recDest.stream.getAudioTracks()) stream.addTrack(tr);
 
     const mime = pickMime();
@@ -888,11 +908,11 @@ class Game {
     };
 
     this.recorder.onstop = () => this.saveRecording();
-
-    this.pause();
-    this.seek(this.startTime);
-
     this.recorder.start(1000);
+    this.afterRecordStart();
+  }
+
+  afterRecordStart() {
     this.play();
     keepAwake(true);
 
@@ -910,7 +930,10 @@ class Game {
     this.recorder = null;
     keepAwake(false);
 
-    if (rec.state !== 'inactive') rec.stop();
+    if (rec.state !== 'inactive') {
+      const p = rec.stop();
+      if (p && p.catch) p.catch(e => alert('Gagal menyimpan rekaman: ' + e.message));
+    }
 
     this.pause();
 
@@ -920,6 +943,12 @@ class Game {
     $('ctlSeek').disabled = false;
     $('optPlayback').disabled = false;
     this.applySettings();
+  }
+
+  saveBlob(blob, ext) {
+    const m = this.a.meta;
+    const who = this.a.player ? ` (${this.a.player})` : '';
+    downloadBlob(blob, `${m.artist} - ${m.title} [${m.version}]${who}.${ext}`.replace(/[\\/:*?"<>|]/g, '_'));
   }
 
   saveRecording() {
@@ -1087,6 +1116,7 @@ class Game {
     // drawing stops in background tabs, pause everything so the video stays in sync
     if (document.hidden) {
       if (this.recorder.state === 'recording') this.recorder.pause();
+      // (WcRecorder also drops audio while paused)
       this.pause();
     } else {
       this.play();
@@ -1153,6 +1183,7 @@ class Game {
     else this.soundTime = t;
 
     this.draw(t);
+    if (this.recorder && this.recorder.captureFrame) this.recorder.captureFrame();
     this.updateControls(t);
   }
 
@@ -1767,6 +1798,164 @@ async function runFastExport() {
     btn.classList.remove('on');
     btn.textContent = '⚡ Ekspor';
     $('ctlSeek').disabled = $('ctlRecord').disabled = $('optPlayback').disabled = false;
+  }
+}
+
+// WcRecorder records in real time like MediaRecorder, but encodes H.264 + AAC with WebCodecs and writes MP4,
+// so phones get an MP4 even where MediaRecorder only does WebM. Audio comes from the live mix, so pitch
+// stays right with DT/HT. It has the same small interface the game uses: state, pause(), resume(), stop().
+class WcRecorder {
+  static supported() {
+    return exportSupported() && typeof MediaStreamTrackProcessor !== 'undefined';
+  }
+
+  constructor(canvas, audioTrack, fps) {
+    this.canvas = canvas;
+    this.track = audioTrack;
+    this.fps = fps;
+    this.state = 'inactive';
+    this.vchunks = [];
+    this.achunks = [];
+    this.onstop = null;
+  }
+
+  async start() {
+    const fps = this.fps;
+    const { width: w, height: h } = this.canvas;
+
+    const vcfg = await pickVideoConfig(w, h, fps);
+    this.venc = new VideoEncoder({
+      output: (chunk, meta) => {
+        if (meta && meta.decoderConfig && meta.decoderConfig.description) this.vdesc = new Uint8Array(meta.decoderConfig.description);
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        this.vchunks.push({ data, key: chunk.type === 'key' });
+      },
+      error: e => (this.error = e),
+    });
+    this.venc.configure(vcfg);
+
+    // the audio encoder is configured from the first audio data (its real sample rate and channel count)
+    const probe = { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 };
+    const sup = await AudioEncoder.isConfigSupported(probe).catch(() => ({ supported: false }));
+    if (!sup.supported) throw new Error('AAC encoding not supported');
+
+    this.aenc = new AudioEncoder({
+      output: (chunk, meta) => {
+        if (meta && meta.decoderConfig && meta.decoderConfig.description) this.adesc = new Uint8Array(meta.decoderConfig.description);
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        this.achunks.push({ data });
+      },
+      error: e => (this.error = e),
+    });
+
+    this.reader = new MediaStreamTrackProcessor({ track: this.track }).readable.getReader();
+
+    this.frameIndex = 0;
+    this.pausedTotal = 0;
+    this.startPerf = performance.now();
+    this.state = 'recording';
+
+    this.audioLoop = this.readAudio();
+  }
+
+  async readAudio() {
+    for (;;) {
+      let res;
+      try {
+        res = await this.reader.read();
+      } catch (e) {
+        break;
+      }
+
+      if (res.done) break;
+
+      const ad = res.value;
+
+      if (!this.sampleRate) {
+        this.sampleRate = ad.sampleRate;
+        this.channels = Math.min(ad.numberOfChannels, 2);
+        this.aenc.configure({ codec: 'mp4a.40.2', sampleRate: this.sampleRate, numberOfChannels: this.channels, bitrate: 192000 });
+      }
+
+      if (this.state === 'recording' && ad.sampleRate === this.sampleRate) {
+        if (ad.numberOfChannels === this.channels) {
+          this.aenc.encode(ad);
+        } else {
+          // downmix/upmix to the configured channel count
+          const n = ad.numberOfFrames;
+          const data = new Float32Array(n * this.channels);
+          for (let c = 0; c < this.channels; c++) {
+            ad.copyTo(data.subarray(c * n, (c + 1) * n), { planeIndex: Math.min(c, ad.numberOfChannels - 1), format: 'f32-planar' });
+          }
+          const fixed = new AudioData({ format: 'f32-planar', sampleRate: ad.sampleRate, numberOfFrames: n, numberOfChannels: this.channels, timestamp: ad.timestamp, data });
+          this.aenc.encode(fixed);
+          fixed.close();
+        }
+      }
+
+      ad.close();
+    }
+  }
+
+  // called after every drawn frame: encodes as many frames as are due, at a fixed frame rate
+  captureFrame() {
+    if (this.state !== 'recording') return;
+
+    const due = Math.floor((performance.now() - this.startPerf - this.pausedTotal) / 1000 * this.fps);
+    if (due - this.frameIndex > this.fps) this.frameIndex = due - this.fps; // don't flood after a stall
+
+    while (this.frameIndex <= due) {
+      if (this.venc.encodeQueueSize > 30) {
+        // encoder can't keep up: repeat the last frame instead of queueing more
+        this.frameIndex = due + 1;
+        break;
+      }
+
+      const f = new VideoFrame(this.canvas, { timestamp: Math.round(this.frameIndex * 1e6 / this.fps), duration: Math.round(1e6 / this.fps) });
+      this.venc.encode(f, { keyFrame: this.frameIndex % (this.fps * 2) === 0 });
+      f.close();
+      this.frameIndex++;
+    }
+  }
+
+  pause() {
+    if (this.state !== 'recording') return;
+    this.state = 'paused';
+    this.pausedAt = performance.now();
+  }
+
+  resume() {
+    if (this.state !== 'paused') return;
+    this.pausedTotal += performance.now() - this.pausedAt;
+    this.state = 'recording';
+  }
+
+  async stop() {
+    if (this.state === 'inactive') return;
+    this.state = 'inactive';
+
+    try {
+      await this.reader.cancel();
+    } catch (e) {
+      // already closed
+    }
+    await this.audioLoop;
+
+    await this.venc.flush();
+    if (this.aenc.state === 'configured') await this.aenc.flush();
+    this.venc.close();
+    this.aenc.close();
+
+    if (this.error) throw this.error;
+
+    const blob = Mp4.build(
+      { width: this.canvas.width, height: this.canvas.height, fps: this.fps, chunks: this.vchunks, description: this.vdesc },
+      this.achunks.length ? { sampleRate: this.sampleRate, channels: this.channels, bitrate: 192000, chunks: this.achunks, description: this.adesc } : null,
+    );
+
+    if (this.onstop) this.onstop(blob);
   }
 }
 
