@@ -3,6 +3,7 @@ name: Deploy mania web viewer
 # Builds the osu!mania replay viewer (web/) with danser's judging compiled to WebAssembly
 # and publishes it to GitHub Pages.
 # One-time setup: repo Settings → Pages → Source: "GitHub Actions".
+# Runs on pushes that touch the viewer or the judging code, or manually from the Actions tab.
 
 on:
   push:
